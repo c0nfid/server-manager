@@ -126,6 +126,7 @@ fun PortBindScreen(serverId: String, onBack: () -> Unit) {
 
             if (status != null) {
                 item { InstallCard(status, server, busy, vm) }
+                item { PortBind6Card(serverId) }
                 if (status.installed) {
                     item { AutomationCard(status, busy, vm, onCron = { dialog = PbDialog.Cron }) }
                     item {
