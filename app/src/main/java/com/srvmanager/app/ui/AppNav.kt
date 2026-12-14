@@ -11,6 +11,7 @@ import androidx.navigation.navArgument
 import com.srvmanager.app.ui.backup.BackupScreen
 import com.srvmanager.app.ui.docker.DockerScreen
 import com.srvmanager.app.ui.keys.KeysScreen
+import com.srvmanager.app.ui.kopia.KopiaScreen
 import com.srvmanager.app.ui.monitor.MonitorScreen
 import com.srvmanager.app.ui.portbind.PortBindScreen
 import com.srvmanager.app.ui.procs.ProcessesScreen
@@ -68,6 +69,7 @@ fun AppNav() {
                 onUfw = { nav.navigate("server/$id/ufw") },
                 onProcesses = { nav.navigate("server/$id/processes") },
                 onDocker = { nav.navigate("server/$id/docker") },
+                onKopia = { nav.navigate("server/$id/kopia") },
             )
         }
         composable(
@@ -109,6 +111,9 @@ fun AppNav() {
                 onBack = { nav.back() },
                 onOpenShell = { cmd -> nav.navigate("server/$id/terminal?cmd=${Uri.encode(cmd)}") },
             )
+        }
+        composable("server/{id}/kopia") { entry ->
+            KopiaScreen(serverId = entry.arguments?.getString("id").orEmpty(), onBack = { nav.back() })
         }
         composable("server/{id}/keysetup") { entry ->
             KeySetupScreen(serverId = entry.arguments?.getString("id").orEmpty(), onBack = { nav.back() })

@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Backup
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Hub
@@ -138,6 +139,7 @@ fun ServerDetailScreen(
     onUfw: () -> Unit,
     onProcesses: () -> Unit,
     onDocker: () -> Unit,
+    onKopia: () -> Unit,
 ) {
     val vm: ServerDetailViewModel = viewModel(key = "detail-$serverId") { ServerDetailViewModel(serverId) }
     val state by vm.state.collectAsStateWithLifecycle()
@@ -184,6 +186,10 @@ fun ServerDetailScreen(
             Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 ActionTile("Процессы и службы", Icons.Filled.Memory, Modifier.weight(1f), onProcesses)
                 ActionTile("Docker", Icons.Filled.Hub, Modifier.weight(1f), onDocker)
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                ActionTile("Kopia", Icons.Filled.Backup, Modifier.weight(1f), onKopia)
+                Spacer(Modifier.weight(1f))
             }
 
             SectionCard(title = "Подключение", icon = Icons.Filled.NetworkCheck) {
