@@ -1,6 +1,7 @@
 package com.srvmanager.app.terminal
 
 import android.view.KeyEvent
+import java.util.Locale
 
 /** Палитра терминала (Tomorrow Night) и 256-цветная таблица xterm. */
 object TerminalColors {
@@ -95,5 +96,76 @@ object KeyEncoder {
         '_'.code, '7'.code, '/'.code, '-'.code -> 31
         '8'.code, '?'.code -> 127
         else -> cp
+    }
+}
+
+/** Распознанное приглашение ввода пароля в интерактивном терминале. */
+data class PasswordPrompt(
+    val line: String,
+    val kind: Kind,
+    val retryAfterFailure: Boolean,
+) {
+    enum class Kind { SUDO, SU }
+}
+
+/**
+ * Распознаёт приглашения ввода пароля sudo/su по текущей строке терминала.
+ * Намеренно не срабатывает на SSH (`user@host's password:`), passphrase ключей и сетевые клиенты.
+ */
+object SudoPromptDetector {
+    private val PASSWORD_FOR_REGEX = Regex("^(password|пароль)\\s+(for|для)\\s+[^@\\s]+\\s*:$", RegexOption.IGNORE_CASE)
+
+    private val EXCLUDED_FRAGMENTS = listOf(
+        "passphrase",
+        "pin",
+        "otp",
+        "token",
+        "verification code",
+        "passcode",
+        "http://",
+        "https://",
+        "git",
+        "ftp",
+        "mysql",
+        "mariadb",
+        "postgres",
+        "psql",
+        "redis",
+        "key ",
+        "id_",
+    )
+
+    private val FAILURE_FRAGMENTS = listOf(
+        "sorry, try again",
+        "incorrect password",
+        "authentication failure",
+        "wrong password",
+        "попробуйте ещё раз",
+        "попробуйте еще раз",
+        "неверный пароль",
+        "сбой проверки подлинности",
+    )
+
+    fun detect(currentLine: String, previousLine: String): PasswordPrompt? {
+        val trimmed = currentLine.trim()
+        if (trimmed.isEmpty() || !trimmed.endsWith(':')) return null
+        val lower = trimmed.lowercase(Locale.ROOT)
+        if (EXCLUDED_FRAGMENTS.any { lower.contains(it) }) return null
+
+        val kind = when {
+            lower.startsWith("[sudo]") -> PasswordPrompt.Kind.SUDO
+            (lower.startsWith("sudo ") || lower.startsWith("sudo:")) &&
+                (lower.contains("password") || lower.contains("парол")) -> PasswordPrompt.Kind.SUDO
+            lower.startsWith("doas ") && lower.endsWith("password:") -> PasswordPrompt.Kind.SUDO
+            trimmed.contains('@') -> return null
+            PASSWORD_FOR_REGEX.matches(trimmed) -> PasswordPrompt.Kind.SUDO
+            trimmed.equals("Password:", ignoreCase = true) || trimmed.equals("Пароль:", ignoreCase = true) ->
+                PasswordPrompt.Kind.SU
+            else -> return null
+        }
+
+        val prevLower = previousLine.trim().lowercase(Locale.ROOT)
+        val retryAfterFailure = FAILURE_FRAGMENTS.any { prevLower.contains(it) }
+        return PasswordPrompt(line = trimmed, kind = kind, retryAfterFailure = retryAfterFailure)
     }
 }

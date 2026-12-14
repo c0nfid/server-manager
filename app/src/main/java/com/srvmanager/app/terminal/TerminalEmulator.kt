@@ -33,6 +33,12 @@ class TermLine(cols: Int, fill: Long) {
         for (cp in text) if (cp != 0) sb.appendCodePoint(cp)
         return sb.toString().trimEnd()
     }
+
+    fun toRawText(): String {
+        val sb = StringBuilder(text.size)
+        for (cp in text) if (cp != 0) sb.appendCodePoint(cp)
+        return sb.toString()
+    }
 }
 
 /**
@@ -882,6 +888,29 @@ class TerminalEmulator(initialCols: Int, initialRows: Int, private val maxScroll
         if (!isAltScreen) scrollback.forEach { sb.append(it.toText()).append('\n') }
         screen.forEach { sb.append(it.toText()).append('\n') }
         sb.toString().trimEnd()
+    }
+
+    /** Текущая и предыдущая логические строки экрана (с учётом переноса длинных строк). */
+    fun cursorLines(): Pair<String, String> = synchronized(lock) {
+        if (isAltScreen) return "" to ""
+        val y = cursorY.coerceIn(0, rows - 1)
+        val (curStart, current) = logicalLine(y)
+        val previous = when {
+            curStart > 0 -> logicalLine(curStart - 1).second
+            scrollback.isNotEmpty() -> scrollback.last().toText()
+            else -> ""
+        }
+        current to previous
+    }
+
+    private fun logicalLine(endRow: Int): Pair<Int, String> {
+        var start = endRow
+        while (start > 0 && screen[start - 1].wrapped) start--
+        val sb = StringBuilder()
+        for (i in start..endRow) {
+            sb.append(if (i < endRow) screen[i].toRawText() else screen[i].toText())
+        }
+        return start to sb.toString()
     }
 }
 

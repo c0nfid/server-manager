@@ -3,32 +3,46 @@ package com.srvmanager.app.ui.terminal
 import android.content.ClipboardManager
 import android.content.Context
 import android.view.KeyEvent
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentPaste
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Keyboard
 import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.Visibility
+import androidx.compose.material.icons.filled.VisibilityOff
+import androidx.compose.material.icons.filled.VpnKey
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -40,6 +54,11 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -48,10 +67,13 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.srvmanager.app.Graph
 import com.srvmanager.app.Prefs
+import com.srvmanager.app.ssh.SshManager
+import com.srvmanager.app.terminal.PasswordPrompt
 import com.srvmanager.app.terminal.TerminalColors
 import com.srvmanager.app.terminal.TerminalSession
 import com.srvmanager.app.terminal.TerminalView
 import com.srvmanager.app.ui.common.AppScaffold
+import com.srvmanager.app.ui.common.ConfirmDialog
 import com.srvmanager.app.ui.common.ErrorCard
 import com.srvmanager.app.ui.common.copyToClipboard
 
@@ -121,10 +143,27 @@ fun TerminalScreen(serverId: String, onBack: () -> Unit, initialCommand: String?
     val session = vm.session
     val status by session.status.collectAsStateWithLifecycle()
     val error by session.error.collectAsStateWithLifecycle()
-    val server = remember(serverId) { Graph.repo.server(serverId) }
+    val detectedPrompt by session.detectedPrompt.collectAsStateWithLifecycle()
+    val promptBannerDismissed by session.promptBannerDismissed.collectAsStateWithLifecycle()
+    val data by Graph.repo.data.collectAsStateWithLifecycle()
+    val server = remember(data, serverId) { data.servers.firstOrNull { it.id == serverId } }
     val context = LocalContext.current
     val viewRef = remember { ViewRef() }
     var menu by remember { mutableStateOf(false) }
+    var showManualConfirm by remember { mutableStateOf(false) }
+    var showPasswordDialog by remember { mutableStateOf(false) }
+    var passwordDialogWarnNoPrompt by remember { mutableStateOf(false) }
+    var passwordDialogAfterFailure by remember { mutableStateOf(false) }
+    var lastPrompt by remember { mutableStateOf<PasswordPrompt?>(null) }
+    if (detectedPrompt != null) lastPrompt = detectedPrompt
+
+    val canUseElevation = server != null && !server.isRoot
+    val savedPassword = server?.effectiveElevationPassword.orEmpty()
+    val passwordTarget = server?.elevationPasswordLabel ?: "sudo"
+    val showPromptBanner = canUseElevation &&
+        status == TerminalSession.Status.CONNECTED &&
+        detectedPrompt != null &&
+        !promptBannerDismissed
 
     val statusText = when (status) {
         TerminalSession.Status.IDLE, TerminalSession.Status.CONNECTING -> "подключение…"
@@ -145,6 +184,17 @@ fun TerminalScreen(serverId: String, onBack: () -> Unit, initialCommand: String?
         Prefs.terminalFontSp = view.fontSizeSp
     }
 
+    fun sendPasswordToTerminal(pwd: String) {
+        viewRef.view?.scrollToBottom()
+        session.sendPassword(pwd)
+    }
+
+    fun openPasswordDialog(warnNoPrompt: Boolean, afterFailure: Boolean) {
+        passwordDialogWarnNoPrompt = warnNoPrompt
+        passwordDialogAfterFailure = afterFailure
+        showPasswordDialog = true
+    }
+
     AppScaffold(
         title = server?.displayName ?: "Терминал",
         subtitle = statusText,
@@ -157,6 +207,28 @@ fun TerminalScreen(serverId: String, onBack: () -> Unit, initialCommand: String?
             Box {
                 IconButton(onClick = { menu = true }) { Icon(Icons.Filled.MoreVert, contentDescription = "Ещё") }
                 DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                    if (canUseElevation) {
+                        DropdownMenuItem(
+                            text = { Text("Ввести пароль $passwordTarget") },
+                            enabled = status == TerminalSession.Status.CONNECTED,
+                            onClick = {
+                                menu = false
+                                val hasPrompt = detectedPrompt != null
+                                if (savedPassword.isNotEmpty()) {
+                                    if (hasPrompt) {
+                                        sendPasswordToTerminal(savedPassword)
+                                    } else {
+                                        showManualConfirm = true
+                                    }
+                                } else {
+                                    openPasswordDialog(
+                                        warnNoPrompt = !hasPrompt,
+                                        afterFailure = detectedPrompt?.retryAfterFailure == true,
+                                    )
+                                }
+                            },
+                        )
+                    }
                     DropdownMenuItem(text = { Text("Крупнее шрифт") }, onClick = { changeFont(1f) })
                     DropdownMenuItem(text = { Text("Мельче шрифт") }, onClick = { changeFont(-1f) })
                     DropdownMenuItem(text = { Text("Копировать экран") }, onClick = {
@@ -215,6 +287,21 @@ fun TerminalScreen(serverId: String, onBack: () -> Unit, initialCommand: String?
                 },
                 modifier = Modifier.weight(1f).fillMaxWidth(),
             )
+            AnimatedVisibility(visible = showPromptBanner) {
+                val prompt = lastPrompt
+                if (prompt != null) {
+                    SudoPromptBanner(
+                        prompt = prompt,
+                        passwordTarget = passwordTarget,
+                        hasSavedPassword = savedPassword.isNotEmpty(),
+                        onSendSaved = { sendPasswordToTerminal(savedPassword) },
+                        onEnterCustom = {
+                            openPasswordDialog(warnNoPrompt = false, afterFailure = prompt.retryAfterFailure)
+                        },
+                        onDismiss = { session.dismissPromptBanner() },
+                    )
+                }
+            }
             ExtraKeysBar(
                 session = session,
                 onSpecial = { code -> viewRef.view?.sendKey(code, ctrl = false, alt = false, shift = false) },
@@ -222,6 +309,201 @@ fun TerminalScreen(serverId: String, onBack: () -> Unit, initialCommand: String?
             )
         }
     }
+
+    if (showManualConfirm && status == TerminalSession.Status.CONNECTED) {
+        ConfirmDialog(
+            title = "Запрос пароля не обнаружен",
+            text = "На экране терминала не найдено приглашение ввода пароля. " +
+                "Если сейчас открыта командная строка или редактор, " +
+                "пароль $passwordTarget напечатается открытым текстом. Отправить всё равно?",
+            confirmText = "Отправить",
+            destructive = true,
+            onConfirm = { sendPasswordToTerminal(savedPassword) },
+            onDismiss = { showManualConfirm = false },
+        )
+    }
+
+    if (showPasswordDialog && status == TerminalSession.Status.CONNECTED) {
+        SudoPasswordDialog(
+            passwordTarget = passwordTarget,
+            hasSavedPassword = savedPassword.isNotEmpty(),
+            warnNoPrompt = passwordDialogWarnNoPrompt,
+            afterFailure = passwordDialogAfterFailure,
+            onSubmit = { pwd, save ->
+                if (save) {
+                    Graph.repo.updateServer(serverId) { it.copy(elevationPassword = pwd) }
+                    SshManager.refreshCachedServer(serverId)
+                }
+                sendPasswordToTerminal(pwd)
+                showPasswordDialog = false
+            },
+            onDismiss = { showPasswordDialog = false },
+        )
+    }
+}
+
+@Composable
+private fun SudoPromptBanner(
+    prompt: PasswordPrompt,
+    passwordTarget: String,
+    hasSavedPassword: Boolean,
+    onSendSaved: () -> Unit,
+    onEnterCustom: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val failed = prompt.retryAfterFailure
+    val bgColor = if (failed) Color(0xFF3B2426) else Color(0xFF232A36)
+    val accentColor = if (failed) Color(0xFFFFB4AB) else MaterialTheme.colorScheme.primary
+    Surface(color = bgColor) {
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 8.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Icon(
+                Icons.Filled.VpnKey,
+                contentDescription = null,
+                tint = accentColor,
+                modifier = Modifier.size(18.dp),
+            )
+            Column(Modifier.weight(1f)) {
+                Text(
+                    text = if (failed) "Пароль не подошёл" else "Запрос пароля $passwordTarget",
+                    color = if (failed) Color(0xFFFFB4AB) else Color(0xFFE6E6E6),
+                    style = MaterialTheme.typography.labelLarge,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = prompt.line,
+                    color = Color(0xFFA8B0BC),
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 11.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            if (hasSavedPassword && !failed) {
+                IconButton(onClick = onEnterCustom, modifier = Modifier.size(34.dp)) {
+                    Icon(
+                        Icons.Filled.Edit,
+                        contentDescription = "Ввести другой пароль",
+                        tint = Color(0xFFC5C8C6),
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+            }
+            Button(
+                onClick = { if (hasSavedPassword && !failed) onSendSaved() else onEnterCustom() },
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                modifier = Modifier.height(34.dp),
+            ) {
+                Text(
+                    when {
+                        failed -> "Другой"
+                        hasSavedPassword -> "Ввести"
+                        else -> "Задать"
+                    },
+                    fontSize = 13.sp,
+                )
+            }
+            IconButton(onClick = onDismiss, modifier = Modifier.size(32.dp)) {
+                Icon(
+                    Icons.Filled.Close,
+                    contentDescription = "Скрыть",
+                    tint = Color(0xFFA8B0BC),
+                    modifier = Modifier.size(18.dp),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun SudoPasswordDialog(
+    passwordTarget: String,
+    hasSavedPassword: Boolean,
+    warnNoPrompt: Boolean,
+    afterFailure: Boolean,
+    onSubmit: (password: String, save: Boolean) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var password by remember { mutableStateOf("") }
+    var showPassword by remember { mutableStateOf(false) }
+    var saveToServer by remember { mutableStateOf(!hasSavedPassword || afterFailure) }
+
+    fun submit() {
+        if (password.isNotEmpty()) onSubmit(password, saveToServer)
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Пароль $passwordTarget") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (warnNoPrompt) {
+                    Text(
+                        "Запрос пароля на экране не обнаружен. Если сейчас открыта командная строка или редактор, " +
+                            "пароль напечатается открытым текстом.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                } else if (afterFailure) {
+                    Text(
+                        "Предыдущий пароль не подошёл. Введите другой пароль.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
+                OutlinedTextField(
+                    value = password,
+                    onValueChange = { password = it },
+                    label = { Text("Пароль $passwordTarget") },
+                    singleLine = true,
+                    visualTransformation = if (showPassword) VisualTransformation.None else PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(
+                        keyboardType = KeyboardType.Password,
+                        imeAction = ImeAction.Done,
+                    ),
+                    keyboardActions = KeyboardActions(onDone = { submit() }),
+                    trailingIcon = {
+                        IconButton(onClick = { showPassword = !showPassword }) {
+                            Icon(
+                                if (showPassword) Icons.Filled.VisibilityOff else Icons.Filled.Visibility,
+                                contentDescription = if (showPassword) "Скрыть" else "Показать",
+                            )
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .clickable { saveToServer = !saveToServer },
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Checkbox(
+                        checked = saveToServer,
+                        onCheckedChange = { saveToServer = it },
+                    )
+                    Text(
+                        "Сохранить в настройках сервера",
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(enabled = password.isNotEmpty(), onClick = { submit() }) {
+                Text("Отправить")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Отмена") }
+        },
+    )
 }
 
 @Composable

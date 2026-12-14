@@ -25,6 +25,8 @@ class TerminalSession(private val serverId: String, private val initialCommand: 
     val emulator = TerminalEmulator(80, 24)
     val status = MutableStateFlow(Status.IDLE)
     val error = MutableStateFlow<Throwable?>(null)
+    val detectedPrompt = MutableStateFlow<PasswordPrompt?>(null)
+    val promptBannerDismissed = MutableStateFlow(false)
 
     /** «Залипающие» модификаторы с панели дополнительных клавиш. */
     val ctrl = mutableStateOf(false)
@@ -105,7 +107,15 @@ class TerminalSession(private val serverId: String, private val initialCommand: 
                     }
                     if (n < 0) break
                     if (n > 0) {
+                        var hasNewline = false
+                        for (i in 0 until n) {
+                            if (buffer[i] == '\n'.code.toByte()) {
+                                hasNewline = true
+                                break
+                            }
+                        }
                         emulator.append(buffer, 0, n)
+                        updatePasswordPrompt(hasNewline)
                         onScreenUpdate?.invoke()
                     }
                 }
@@ -121,6 +131,8 @@ class TerminalSession(private val serverId: String, private val initialCommand: 
                 if (gen == generation) {
                     output = null
                     channel = null
+                    detectedPrompt.value = null
+                    promptBannerDismissed.value = false
                 }
                 opened?.disconnect()
                 onScreenUpdate?.invoke()
@@ -134,9 +146,42 @@ class TerminalSession(private val serverId: String, private val initialCommand: 
         val old = channel
         channel = null
         output = null
+        detectedPrompt.value = null
+        promptBannerDismissed.value = false
         runCatching { old?.disconnect() }
         status.value = Status.IDLE
         connect()
+    }
+
+    private fun updatePasswordPrompt(hasNewline: Boolean) {
+        val (cur, prev) = emulator.cursorLines()
+        val detected = SudoPromptDetector.detect(cur, prev)
+        if (detected == null) {
+            detectedPrompt.value = null
+            promptBannerDismissed.value = false
+        } else {
+            val previous = detectedPrompt.value
+            detectedPrompt.value = detected
+            if (previous == null || hasNewline || detected != previous) {
+                promptBannerDismissed.value = false
+            }
+        }
+    }
+
+    fun dismissPromptBanner() {
+        promptBannerDismissed.value = true
+    }
+
+    /**
+     * Отправляет пароль напрямую в поток терминала с переводом строки (без bracketed paste),
+     * сбрасывая залипшие модификаторы Ctrl/Alt и скрывая баннер до следующего вывода сервера.
+     */
+    fun sendPassword(password: String) {
+        ctrl.value = false
+        alt.value = false
+        promptBannerDismissed.value = true
+        val clean = password.replace("\r", "").replace("\n", "")
+        writeText(clean + "\r")
     }
 
     private fun execute(task: () -> Unit) {

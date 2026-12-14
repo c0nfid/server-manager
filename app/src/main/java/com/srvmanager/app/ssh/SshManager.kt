@@ -116,7 +116,7 @@ private class TofuHostKeyRepository(private val expected: String?) : HostKeyRepo
     override fun getHostKey(host: String?, type: String?): Array<HostKey> = emptyArray()
 }
 
-class SshConnection internal constructor(val server: Server, internal val session: Session) {
+class SshConnection internal constructor(@Volatile var server: Server, internal val session: Session) {
     val isConnected: Boolean get() = session.isConnected
 
     val serverVersion: String? get() = session.serverVersion
@@ -185,7 +185,7 @@ class SshConnection internal constructor(val server: Server, internal val sessio
         val payload = "exec sh -c $inner\n"
         var result = exec("env LC_ALL=C sudo -n su", payload.toByteArray(Charsets.UTF_8), timeoutMs)
         if (!result.ok && result.stderr.contains("password is required")) {
-            val password = server.elevationPassword.ifEmpty { server.password }
+            val password = server.effectiveElevationPassword
             if (password.isEmpty()) {
                 throw SudoException("sudo su запросил пароль: укажите пароль sudo в настройках сервера (раздел «Права root»)")
             }
@@ -197,7 +197,7 @@ class SshConnection internal constructor(val server: Server, internal val sessio
     }
 
     private suspend fun runSudo(inner: String, timeoutMs: Long): ExecResult {
-        val password = server.elevationPassword.ifEmpty { server.password }
+        val password = server.effectiveElevationPassword
         val result = if (password.isNotEmpty()) {
             exec("env LC_ALL=C sudo -S -p '' sh -c $inner", (password + "\n").toByteArray(Charsets.UTF_8), timeoutMs)
         } else {
@@ -225,7 +225,7 @@ class SshConnection internal constructor(val server: Server, internal val sessio
 
     /** su читает пароль только с терминала, поэтому команда выполняется в PTY. */
     private suspend fun runSu(inner: String, timeoutMs: Long): ExecResult {
-        val rootPassword = server.elevationPassword
+        val rootPassword = server.effectiveElevationPassword
         if (rootPassword.isEmpty()) {
             throw SudoException("Для su нужен пароль root: укажите его в настройках сервера (раздел «Права root»)")
         }
@@ -426,6 +426,12 @@ object SshManager {
     }
 
     fun disconnect(serverId: String) = markDisconnected(serverId)
+
+    /** Обновляет данные сервера в активной сессии без разрыва соединения (например, после сохранения пароля sudo). */
+    fun refreshCachedServer(serverId: String) {
+        val fresh = Graph.repo.server(serverId) ?: return
+        connections[serverId]?.server = fresh
+    }
 
     fun disconnectAll() {
         connections.keys.toList().forEach { markDisconnected(it) }

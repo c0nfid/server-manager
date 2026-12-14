@@ -68,6 +68,18 @@ data class Server(
             elevationPassword.isNotEmpty() -> "sudo (отдельный пароль)"
             else -> "sudo (пароль входа)"
         }
+
+    /** Пароль для повышения прав: для su — пароль root, для sudo/sudo su — отдельный пароль sudo или пароль входа. */
+    val effectiveElevationPassword: String
+        get() = when {
+            isRoot -> ""
+            elevation == Elevation.SU -> elevationPassword
+            else -> elevationPassword.ifEmpty { password }
+        }
+
+    /** Подпись типа пароля повышения прав для интерфейса ("root" для su, "sudo" для sudo/sudo su). */
+    val elevationPasswordLabel: String
+        get() = if (elevation == Elevation.SU) "root" else "sudo"
 }
 
 @Serializable
