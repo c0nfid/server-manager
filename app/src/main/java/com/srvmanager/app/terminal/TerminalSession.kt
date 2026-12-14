@@ -19,7 +19,11 @@ import java.util.concurrent.Executors
 
 /** Интерактивная SSH-сессия (канал shell с PTY), связанная с эмулятором. */
 /** [initialCommand] — команда, которая вводится сразу после открытия shell (например, docker exec). */
-class TerminalSession(private val serverId: String, private val initialCommand: String? = null) {
+class TerminalSession(
+    val serverId: String,
+    val sessionKey: String = serverId,
+    private val initialCommand: String? = null,
+) {
     enum class Status { IDLE, CONNECTING, CONNECTED, CLOSED, ERROR }
 
     val emulator = TerminalEmulator(80, 24)
@@ -35,9 +39,17 @@ class TerminalSession(private val serverId: String, private val initialCommand: 
     @Volatile
     var onScreenUpdate: (() -> Unit)? = null
 
+    @Volatile
+    var isReleased: Boolean = false
+        private set
+
+    val isKeepAliveNeeded: Boolean
+        get() = !isReleased && (status.value == Status.CONNECTING || status.value == Status.CONNECTED)
+
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val writer: ExecutorService = Executors.newSingleThreadExecutor()
     private var readerJob: Job? = null
+    private var resumeCheckJob: Job? = null
 
     @Volatile
     private var channel: ChannelShell? = null
@@ -57,8 +69,21 @@ class TerminalSession(private val serverId: String, private val initialCommand: 
     @Volatile
     private var heightPx = 0
 
+    @Volatile
+    private var everConnected = false
+
+    @Volatile
+    private var droppedUnexpectedly = false
+
     init {
         emulator.responder = { bytes -> write(bytes) }
+    }
+
+    private fun setStatus(next: Status) {
+        if (status.value != next) {
+            status.value = next
+            TerminalSessionManager.notifyStatusChanged()
+        }
     }
 
     /** Вызывается View при изменении размера; первое измерение запускает подключение. */
@@ -81,20 +106,24 @@ class TerminalSession(private val serverId: String, private val initialCommand: 
     private var generation = 0
 
     fun connect() {
+        if (isReleased) return
         val current = status.value
         if (current == Status.CONNECTING || current == Status.CONNECTED) return
-        status.value = Status.CONNECTING
+        droppedUnexpectedly = false
+        setStatus(Status.CONNECTING)
         error.value = null
         val gen = ++generation
         readerJob = scope.launch {
             var opened: ChannelShell? = null
+            var readIoError = false
             try {
                 val (shell, input) = SshManager.withConnection(serverId) { it.openShell(cols, rows, widthPx, heightPx) }
                 opened = shell
                 if (gen != generation) return@launch
                 channel = shell
                 output = shell.outputStream
-                status.value = Status.CONNECTED
+                everConnected = true
+                setStatus(Status.CONNECTED)
                 // Размер View мог измениться, пока открывался канал (анимация клавиатуры).
                 execute { shell.setPtySize(cols, rows, widthPx, heightPx) }
                 if (!initialCommand.isNullOrBlank()) writeText(initialCommand + "\r")
@@ -103,6 +132,7 @@ class TerminalSession(private val serverId: String, private val initialCommand: 
                     val n = try {
                         input.read(buffer)
                     } catch (e: IOException) {
+                        readIoError = true
                         -1
                     }
                     if (n < 0) break
@@ -119,13 +149,18 @@ class TerminalSession(private val serverId: String, private val initialCommand: 
                         onScreenUpdate?.invoke()
                     }
                 }
-                if (gen == generation) status.value = Status.CLOSED
+                if (gen == generation) {
+                    val transportAlive = runCatching { shell.session?.isConnected == true }.getOrDefault(false)
+                    droppedUnexpectedly = readIoError || !transportAlive
+                    setStatus(Status.CLOSED)
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 if (gen == generation) {
+                    droppedUnexpectedly = everConnected
                     error.value = e
-                    status.value = Status.ERROR
+                    setStatus(Status.ERROR)
                 }
             } finally {
                 if (gen == generation) {
@@ -140,7 +175,44 @@ class TerminalSession(private val serverId: String, private val initialCommand: 
         }
     }
 
-    fun reconnect() {
+    /**
+     * Вызывается при возврате приложения на передний план (ON_RESUME):
+     * проверяет живость соединения и автоматически переподключается при сетевом обрыве.
+     */
+    fun onAppResumed() {
+        if (isReleased) return
+        when (status.value) {
+            Status.CONNECTED -> {
+                if (resumeCheckJob?.isActive == true) return
+                resumeCheckJob = scope.launch {
+                    val alive = SshManager.pingConnection(serverId) && (channel?.isConnected == true)
+                    if (!alive && !isReleased && status.value == Status.CONNECTED) {
+                        appendSystemNotice("[соединение потеряно, переподключение…]")
+                        reconnect(resetTransport = true)
+                    } else if (alive) {
+                        execute { channel?.setPtySize(cols, rows, widthPx, heightPx) }
+                        onScreenUpdate?.invoke()
+                    }
+                }
+            }
+            Status.CLOSED, Status.ERROR -> {
+                if (everConnected && droppedUnexpectedly) {
+                    appendSystemNotice("[переподключение…]")
+                    reconnect(resetTransport = true)
+                }
+            }
+            else -> Unit
+        }
+    }
+
+    private fun appendSystemNotice(text: String) {
+        val bytes = "\r\n\u001b[90m$text\u001b[0m\r\n".toByteArray(Charsets.UTF_8)
+        emulator.append(bytes, 0, bytes.size)
+        onScreenUpdate?.invoke()
+    }
+
+    fun reconnect(resetTransport: Boolean = false) {
+        if (isReleased) return
         generation++
         readerJob?.cancel()
         val old = channel
@@ -149,7 +221,8 @@ class TerminalSession(private val serverId: String, private val initialCommand: 
         detectedPrompt.value = null
         promptBannerDismissed.value = false
         runCatching { old?.disconnect() }
-        status.value = Status.IDLE
+        if (resetTransport) SshManager.dropTransport(serverId)
+        setStatus(Status.IDLE)
         connect()
     }
 
@@ -215,8 +288,19 @@ class TerminalSession(private val serverId: String, private val initialCommand: 
     }
 
     fun close() {
+        TerminalSessionManager.closeSession(sessionKey)
+    }
+
+    internal fun closeInternal() {
+        if (isReleased) return
+        isReleased = true
+        resumeCheckJob?.cancel()
         readerJob?.cancel()
-        runCatching { channel?.disconnect() }
+        val old = channel
+        channel = null
+        output = null
+        runCatching { old?.disconnect() }
+        status.value = Status.CLOSED
         writer.shutdownNow()
         scope.cancel()
     }

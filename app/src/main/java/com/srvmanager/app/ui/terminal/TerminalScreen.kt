@@ -1,8 +1,14 @@
 package com.srvmanager.app.ui.terminal
 
+import android.Manifest
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.pm.PackageManager
+import android.os.Build
 import android.view.KeyEvent
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -23,6 +29,7 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Keyboard
@@ -44,6 +51,8 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -62,7 +71,11 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.ViewModel
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.srvmanager.app.Graph
@@ -71,17 +84,20 @@ import com.srvmanager.app.ssh.SshManager
 import com.srvmanager.app.terminal.PasswordPrompt
 import com.srvmanager.app.terminal.TerminalColors
 import com.srvmanager.app.terminal.TerminalSession
+import com.srvmanager.app.terminal.TerminalSessionManager
 import com.srvmanager.app.terminal.TerminalView
 import com.srvmanager.app.ui.common.AppScaffold
 import com.srvmanager.app.ui.common.ConfirmDialog
 import com.srvmanager.app.ui.common.ErrorCard
 import com.srvmanager.app.ui.common.copyToClipboard
 
-class TerminalViewModel(serverId: String, initialCommand: String?) : ViewModel() {
-    val session = TerminalSession(serverId, initialCommand)
+class TerminalViewModel(serverId: String, private val initialCommand: String?) : ViewModel() {
+    val session: TerminalSession = TerminalSessionManager.acquire(serverId, initialCommand)
 
     override fun onCleared() {
-        session.close()
+        // Разовые сессии (например, docker exec) закрываются при уходе с экрана;
+        // основная консоль сервера продолжает жить в фоне через TerminalSessionManager.
+        if (!initialCommand.isNullOrBlank()) session.close()
     }
 }
 
@@ -156,6 +172,31 @@ fun TerminalScreen(serverId: String, onBack: () -> Unit, initialCommand: String?
     var passwordDialogAfterFailure by remember { mutableStateOf(false) }
     var lastPrompt by remember { mutableStateOf<PasswordPrompt?>(null) }
     if (detectedPrompt != null) lastPrompt = detectedPrompt
+    var selectedText by remember { mutableStateOf<String?>(null) }
+    val hasSelection = selectedText != null
+
+    BackHandler(enabled = hasSelection) { viewRef.view?.clearSelection() }
+
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner, session) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) session.onAppResumed()
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    val notifLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { }
+    LaunchedEffect(Unit) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !Prefs.notifPermissionAsked) {
+            val granted = ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) ==
+                PackageManager.PERMISSION_GRANTED
+            if (!granted) {
+                Prefs.notifPermissionAsked = true
+                notifLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
+    }
 
     val canUseElevation = server != null && !server.isRoot
     val savedPassword = server?.effectiveElevationPassword.orEmpty()
@@ -229,6 +270,10 @@ fun TerminalScreen(serverId: String, onBack: () -> Unit, initialCommand: String?
                             },
                         )
                     }
+                    DropdownMenuItem(text = { Text("Выделить текст") }, onClick = {
+                        menu = false
+                        viewRef.view?.startSelection()
+                    })
                     DropdownMenuItem(text = { Text("Крупнее шрифт") }, onClick = { changeFont(1f) })
                     DropdownMenuItem(text = { Text("Мельче шрифт") }, onClick = { changeFont(-1f) })
                     DropdownMenuItem(text = { Text("Копировать экран") }, onClick = {
@@ -241,7 +286,12 @@ fun TerminalScreen(serverId: String, onBack: () -> Unit, initialCommand: String?
                     })
                     DropdownMenuItem(text = { Text("Переподключиться") }, onClick = {
                         menu = false
-                        session.reconnect()
+                        session.reconnect(resetTransport = true)
+                    })
+                    DropdownMenuItem(text = { Text("Завершить сессию") }, onClick = {
+                        menu = false
+                        session.close()
+                        onBack()
                     })
                     DropdownMenuItem(text = { Text("Скрыть клавиатуру") }, onClick = {
                         menu = false
@@ -257,7 +307,7 @@ fun TerminalScreen(serverId: String, onBack: () -> Unit, initialCommand: String?
             }
             val err = error
             if (status == TerminalSession.Status.ERROR && err != null) {
-                ErrorCard(err, onRetry = { session.reconnect() }, modifier = Modifier.padding(8.dp))
+                ErrorCard(err, onRetry = { session.reconnect(resetTransport = true) }, modifier = Modifier.padding(8.dp))
             }
             if (status == TerminalSession.Status.CLOSED) {
                 Row(
@@ -266,7 +316,7 @@ fun TerminalScreen(serverId: String, onBack: () -> Unit, initialCommand: String?
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
                     Text("Сессия завершена", color = Color(TerminalColors.FOREGROUND))
-                    Button(onClick = { session.reconnect() }) { Text("Переподключиться") }
+                    Button(onClick = { session.reconnect(resetTransport = true) }) { Text("Переподключиться") }
                 }
             }
             AndroidView(
@@ -274,20 +324,36 @@ fun TerminalScreen(serverId: String, onBack: () -> Unit, initialCommand: String?
                     TerminalView(ctx).apply {
                         setFontSize(Prefs.terminalFontSp)
                         onFontSizeChanged = { Prefs.terminalFontSp = it }
-                        onLongPress = { paste() }
+                        onSelectionChanged = { selectedText = it }
                         attach(session)
                         viewRef.view = this
                         post { showKeyboard() }
                     }
                 },
-                update = { it.attach(session) },
+                update = {
+                    it.onSelectionChanged = { text -> selectedText = text }
+                    it.attach(session)
+                },
                 onRelease = {
+                    it.onSelectionChanged = null
                     it.detach()
                     if (viewRef.view === it) viewRef.view = null
                 },
                 modifier = Modifier.weight(1f).fillMaxWidth(),
             )
-            AnimatedVisibility(visible = showPromptBanner) {
+            AnimatedVisibility(visible = hasSelection) {
+                val text = selectedText.orEmpty()
+                SelectionActionBar(
+                    selectedText = text,
+                    onSelectLine = { viewRef.view?.expandSelectionToLines() },
+                    onCopy = {
+                        if (text.isNotEmpty()) copyToClipboard(context, "terminal", text)
+                        viewRef.view?.clearSelection()
+                    },
+                    onDismiss = { viewRef.view?.clearSelection() },
+                )
+            }
+            AnimatedVisibility(visible = !hasSelection && showPromptBanner) {
                 val prompt = lastPrompt
                 if (prompt != null) {
                     SudoPromptBanner(
@@ -339,6 +405,74 @@ fun TerminalScreen(serverId: String, onBack: () -> Unit, initialCommand: String?
             },
             onDismiss = { showPasswordDialog = false },
         )
+    }
+}
+
+@Composable
+private fun SelectionActionBar(
+    selectedText: String,
+    onSelectLine: () -> Unit,
+    onCopy: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val preview = selectedText.replace('\n', ' ').trim()
+    Surface(color = Color(0xFF232A36)) {
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 8.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Icon(
+                Icons.Filled.ContentCopy,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.size(18.dp),
+            )
+            Column(Modifier.weight(1f)) {
+                Text(
+                    text = "Выделено: ${selectedText.length} симв.",
+                    color = Color(0xFFE6E6E6),
+                    style = MaterialTheme.typography.labelLarge,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (preview.isNotEmpty()) {
+                    Text(
+                        text = preview,
+                        color = Color(0xFFA8B0BC),
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 11.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+            TextButton(
+                onClick = onSelectLine,
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                modifier = Modifier.height(34.dp),
+            ) {
+                Text("Строка", fontSize = 13.sp, color = Color(0xFFC5C8C6))
+            }
+            Button(
+                onClick = onCopy,
+                enabled = selectedText.isNotEmpty(),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                modifier = Modifier.height(34.dp),
+            ) {
+                Text("Копировать", fontSize = 13.sp)
+            }
+            IconButton(onClick = onDismiss, modifier = Modifier.size(32.dp)) {
+                Icon(
+                    Icons.Filled.Close,
+                    contentDescription = "Снять выделение",
+                    tint = Color(0xFFA8B0BC),
+                    modifier = Modifier.size(18.dp),
+                )
+            }
+        }
     }
 }
 

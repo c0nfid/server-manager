@@ -50,4 +50,8 @@ object Prefs {
     var monitorIntervalSec: Int
         get() = sp.getInt("monitor_interval_sec", 3)
         set(value) = sp.edit().putInt("monitor_interval_sec", value).apply()
+
+    var notifPermissionAsked: Boolean
+        get() = sp.getBoolean("notif_permission_asked", false)
+        set(value) = sp.edit().putBoolean("notif_permission_asked", value).apply()
 }

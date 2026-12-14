@@ -10,12 +10,14 @@ import com.jcraft.jsch.HostKeyRepository
 import com.jcraft.jsch.JSch
 import com.jcraft.jsch.JSchException
 import com.jcraft.jsch.Session
+import com.jcraft.jsch.SocketFactory
 import com.jcraft.jsch.UserInfo
 import com.srvmanager.app.Graph
 import com.srvmanager.app.data.AuthType
 import com.srvmanager.app.data.Elevation
 import com.srvmanager.app.data.Server
 import com.srvmanager.app.data.SshKey
+import com.srvmanager.app.terminal.TerminalSessionManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -28,6 +30,8 @@ import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.InputStream
+import java.io.OutputStream
+import java.net.Socket
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 
@@ -367,9 +371,32 @@ class SshConnection internal constructor(@Volatile var server: Server, internal 
             channel to input
         }
 
+    suspend fun sendKeepAlive(): Boolean = withContext(Dispatchers.IO) {
+        if (!session.isConnected) return@withContext false
+        try {
+            session.sendKeepAliveMsg()
+            session.isConnected
+        } catch (e: Exception) {
+            false
+        }
+    }
+
     fun disconnect() {
         runCatching { session.disconnect() }
     }
+}
+
+/** Включает TCP SO_KEEPALIVE и TCP_NODELAY на SSH-сокетах для устойчивости в фоне и мобильных сетях. */
+private object KeepAliveSocketFactory : SocketFactory {
+    override fun createSocket(host: String, port: Int): Socket =
+        Socket(host, port).apply {
+            keepAlive = true
+            tcpNoDelay = true
+        }
+
+    override fun getInputStream(socket: Socket): InputStream = socket.getInputStream()
+
+    override fun getOutputStream(socket: Socket): OutputStream = socket.getOutputStream()
 }
 
 data class ConnectionTest(val latencyMs: Long, val serverVersion: String?, val hostKey: HostKeyInfo?)
@@ -425,7 +452,21 @@ object SshManager {
         _active.update { it - serverId }
     }
 
-    fun disconnect(serverId: String) = markDisconnected(serverId)
+    fun disconnect(serverId: String) {
+        TerminalSessionManager.closeForServer(serverId)
+        markDisconnected(serverId)
+    }
+
+    /** Сбрасывает только SSH-транспорт без закрытия объекта TerminalSession (для переподключения). */
+    fun dropTransport(serverId: String) = markDisconnected(serverId)
+
+    /** Проверяет, жива ли кэшированная SSH-сессия, отправкой keep-alive. */
+    suspend fun pingConnection(serverId: String): Boolean {
+        val conn = connections[serverId] ?: return false
+        val alive = conn.sendKeepAlive()
+        if (!alive) markDisconnected(serverId)
+        return alive
+    }
 
     /** Обновляет данные сервера в активной сессии без разрыва соединения (например, после сохранения пароля sudo). */
     fun refreshCachedServer(serverId: String) {
@@ -434,6 +475,7 @@ object SshManager {
     }
 
     fun disconnectAll() {
+        TerminalSessionManager.closeAll()
         connections.keys.toList().forEach { markDisconnected(it) }
     }
 
@@ -476,8 +518,9 @@ object SshManager {
                 AuthMode.AUTO -> "publickey,keyboard-interactive,password"
             },
         )
-        session.setServerAliveInterval(15_000)
-        session.setServerAliveCountMax(3)
+        session.setSocketFactory(KeepAliveSocketFactory)
+        session.setServerAliveInterval(20_000)
+        session.setServerAliveCountMax(15)
         try {
             session.connect(15_000)
         } catch (e: JSchException) {

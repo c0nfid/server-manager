@@ -101,6 +101,8 @@ class TerminalEmulator(initialCols: Int, initialRows: Int, private val maxScroll
     private var altScreen = Array(rows) { TermLine(cols, DEFAULT_STYLE) }
     private var screen = mainScreen
     private val scrollback = ArrayDeque<TermLine>()
+    var totalLinesEvicted: Long = 0L
+        private set
 
     var isAltScreen = false
         private set
@@ -703,7 +705,10 @@ class TerminalEmulator(initialCols: Int, initialRows: Int, private val maxScroll
                 screen[y].clear(0, cols, fill)
                 screen[y].wrapped = false
             }
-            3 -> if (!isAltScreen) scrollback.clear()
+            3 -> if (!isAltScreen) {
+                totalLinesEvicted += scrollback.size
+                scrollback.clear()
+            }
         }
         wrapPending = false
     }
@@ -769,7 +774,10 @@ class TerminalEmulator(initialCols: Int, initialRows: Int, private val maxScroll
 
     private fun addScrollback(line: TermLine) {
         scrollback.addLast(line)
-        while (scrollback.size > maxScrollback) scrollback.removeFirst()
+        while (scrollback.size > maxScrollback) {
+            scrollback.removeFirst()
+            totalLinesEvicted++
+        }
     }
 
     private fun softReset() {
@@ -911,6 +919,105 @@ class TerminalEmulator(initialCols: Int, initialRows: Int, private val maxScroll
             sb.append(if (i < endRow) screen[i].toRawText() else screen[i].toText())
         }
         return start to sb.toString()
+    }
+
+    // ------------------------------------------------------------------ выделение и извлечение текста
+
+    /** Глобальный индекс строки (инвариантен при прокрутке и добавлении строк снизу). Вызывать под [lock]. */
+    fun globalRowOf(screenRow: Int, scrollOffset: Int): Long {
+        val r = screenRow.coerceIn(0, rows - 1)
+        if (isAltScreen) return r.toLong()
+        val off = scrollOffset.coerceIn(0, scrollback.size)
+        return totalLinesEvicted + (scrollback.size - off + r)
+    }
+
+    /** Экранная строка для [globalRow] при текущем [scrollOffset] (может быть вне 0 until rows). Вызывать под [lock]. */
+    fun screenRowOf(globalRow: Long, scrollOffset: Int): Int {
+        if (isAltScreen) return globalRow.toInt()
+        val off = scrollOffset.coerceIn(0, scrollback.size)
+        return (globalRow - totalLinesEvicted - (scrollback.size - off)).toInt()
+    }
+
+    private fun lineAtGlobalRow(globalRow: Long): TermLine? {
+        if (isAltScreen) {
+            val i = globalRow.toInt()
+            return if (i in 0 until rows) screen[i] else null
+        }
+        val idx = (globalRow - totalLinesEvicted).toInt()
+        return when {
+            idx < 0 -> null
+            idx < scrollback.size -> scrollback[idx]
+            idx < scrollback.size + rows -> screen[idx - scrollback.size]
+            else -> null
+        }
+    }
+
+    private fun isSpaceCell(cp: Int): Boolean = cp == ' '.code || cp == '\t'.code
+
+    /** Границы слова (непробельного токена) или всей непустой строки в позиции ([globalRow], [col]). */
+    fun wordBoundsAt(globalRow: Long, col: Int): Pair<Int, Int> = synchronized(lock) {
+        val line = lineAtGlobalRow(globalRow) ?: return col.coerceIn(0, cols - 1) to col.coerceIn(0, cols - 1)
+        if (line.text.isEmpty()) return 0 to 0
+        var c = col.coerceIn(0, line.text.lastIndex)
+        if (line.text[c] == 0 && c > 0) c--
+        if (!isSpaceCell(line.text[c])) {
+            var left = c
+            while (left > 0 && !isSpaceCell(line.text[left - 1])) left--
+            var right = c
+            while (right + 1 < line.text.size && !isSpaceCell(line.text[right + 1])) right++
+            return left to right
+        }
+        var first = 0
+        while (first < line.text.size && isSpaceCell(line.text[first])) first++
+        if (first >= line.text.size) return c to c
+        var last = line.text.lastIndex
+        while (last > first && isSpaceCell(line.text[last])) last--
+        first to last
+    }
+
+    /** Границы всей логической строки (с учётом переноса wrapped): (startRow, endRow, endCol). */
+    fun logicalLineBounds(globalRow: Long): Triple<Long, Long, Int> = synchronized(lock) {
+        var start = globalRow
+        while (lineAtGlobalRow(start - 1)?.wrapped == true) start--
+        var end = globalRow
+        while (lineAtGlobalRow(end)?.wrapped == true && lineAtGlobalRow(end + 1) != null) end++
+        val endLine = lineAtGlobalRow(end)
+        var endCol = (endLine?.text?.lastIndex ?: (cols - 1)).coerceAtLeast(0)
+        if (endLine != null) {
+            while (endCol > 0 && isSpaceCell(endLine.text[endCol])) endCol--
+        }
+        Triple(start, end, endCol)
+    }
+
+    /** Извлекает текст выделенного диапазона ([startRow],[startCol])..([endRow],[endCol]) включительно. */
+    fun extractText(startRow: Long, startCol: Int, endRow: Long, endCol: Int): String = synchronized(lock) {
+        val ordered = startRow < endRow || (startRow == endRow && startCol <= endCol)
+        val sr = if (ordered) startRow else endRow
+        val sc = if (ordered) startCol else endCol
+        val er = if (ordered) endRow else startRow
+        val ec = if (ordered) endCol else startCol
+        val sb = StringBuilder()
+        var r = sr
+        while (r <= er) {
+            val line = lineAtGlobalRow(r)
+            if (line != null && line.text.isNotEmpty()) {
+                val from = if (r == sr) sc.coerceIn(0, line.text.size) else 0
+                val to = if (r == er) min(ec + 1, line.text.size) else line.text.size
+                val part = StringBuilder()
+                for (i in from until to) {
+                    val cp = line.text[i]
+                    if (cp != 0) part.appendCodePoint(cp)
+                }
+                val keepTrailing = r < er && line.wrapped
+                val text = if (keepTrailing) part.toString() else part.toString().trimEnd()
+                sb.append(text)
+                if (r < er && !line.wrapped) sb.append('\n')
+            } else if (r < er) {
+                sb.append('\n')
+            }
+            r++
+        }
+        sb.toString()
     }
 }
 
