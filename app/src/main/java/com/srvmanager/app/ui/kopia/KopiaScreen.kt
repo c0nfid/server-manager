@@ -707,7 +707,7 @@ private fun SnapshotRow(snap: KopiaSnapshot, onClick: () -> Unit) {
             StatusDot(
                 when {
                     snap.incompleteReason.isNotEmpty() -> StatusColors.warn
-                    snap.errors > 0 -> StatusColors.err
+                    snap.errors > 0 -> StatusColors.bad
                     else -> StatusColors.ok
                 },
             )
@@ -958,7 +958,7 @@ private fun ServiceCard(
 ) {
     SectionCard(title = unit.name, icon = Icons.Filled.Build) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            StatusDot(if (unit.isActive) StatusColors.ok else StatusColors.err)
+            StatusDot(if (unit.isActive) StatusColors.ok else StatusColors.bad)
             Spacer(Modifier.width(8.dp))
             Text(
                 "Состояние: ${unit.active.ifBlank { "неизвестно" }} · Автозапуск: ${unit.enabled.ifBlank { "неизвестно" }}",
