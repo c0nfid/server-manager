@@ -33,6 +33,8 @@ class PortBind6ViewModel(serverId: String) : ViewModel() {
 
     fun install() = run { client.install() }
 
+    fun migrate() = run { client.migrate() }
+
     fun add(inPort: Int, target: String, outPort: Int, protocol: String, bind: String) =
         run { client.add(inPort, target, outPort, protocol, bind) }
 

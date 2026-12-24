@@ -10,7 +10,7 @@ case "$ACTION" in
 Description=Apply saved portbind NAT rules
 Documentation=man:nft(8)
 Wants=network-online.target
-After=network-online.target nftables.service firewalld.service ufw.service
+After=network-online.target nftables.service firewalld.service ufw.service crowdsec-firewall-bouncer.service
 
 [Service]
 Type=oneshot

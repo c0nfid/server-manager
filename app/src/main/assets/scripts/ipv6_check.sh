@@ -30,10 +30,20 @@ STATUS=none
 if [ -n "$ADDR" ]; then STATUS=local; fi
 if [ "$INTERNET" = yes ]; then STATUS=ok; fi
 
+LEGACY=0
+for f in /etc/systemd/system/portbind6-*.service; do
+  [ -f "$f" ] || continue
+  if grep -q '^ExecStart=.*socat' "$f" 2>/dev/null; then
+    LEGACY=$((LEGACY + 1))
+  fi
+done
+
 echo "KERNEL=$KERNEL"
 echo "ADDR=$ADDR"
 echo "ROUTE=$ROUTE"
 echo "INTERNET=$INTERNET"
 echo "STATUS=$STATUS"
 if [ -x /usr/local/sbin/portbind6 ]; then echo "MODULE=$(/usr/local/sbin/portbind6 version 2>/dev/null)"; else echo 'MODULE='; fi
+if command -v realm >/dev/null 2>&1; then echo 'REALM=yes'; else echo 'REALM=no'; fi
 if command -v socat >/dev/null 2>&1; then echo 'SOCAT=yes'; else echo 'SOCAT=no'; fi
+echo "LEGACY=$LEGACY"

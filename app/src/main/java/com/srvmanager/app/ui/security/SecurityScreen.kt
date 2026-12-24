@@ -9,25 +9,24 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.CheckCircle
-import androidx.compose.material.icons.filled.Error
 import androidx.compose.material.icons.filled.NetworkCheck
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Shield
+import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material.icons.filled.VpnKey
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -45,17 +44,22 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.srvmanager.app.Graph
+import com.srvmanager.app.security.CrowdSecSummary
 import com.srvmanager.app.security.SecurityStatus
+import com.srvmanager.app.security.UnattendedConfig
+import com.srvmanager.app.security.UnattendedStatus
 import com.srvmanager.app.ui.common.AppScaffold
+import com.srvmanager.app.ui.common.ChipRow
 import com.srvmanager.app.ui.common.ErrorCard
 import com.srvmanager.app.ui.common.LabeledValue
 import com.srvmanager.app.ui.common.OutputBlock
 import com.srvmanager.app.ui.common.SectionCard
+import com.srvmanager.app.ui.common.StatusDot
 import com.srvmanager.app.ui.common.StepsCard
 import com.srvmanager.app.ui.theme.StatusColors
 
 @Composable
-fun SecurityScreen(serverId: String, onBack: () -> Unit) {
+fun SecurityScreen(serverId: String, onBack: () -> Unit, onOpenCrowdSec: () -> Unit) {
     val vm: SecurityViewModel = viewModel(key = "security-$serverId") { SecurityViewModel(serverId) }
     val state by vm.state.collectAsStateWithLifecycle()
     val server = remember(serverId) { Graph.repo.server(serverId) }
@@ -86,6 +90,17 @@ fun SecurityScreen(serverId: String, onBack: () -> Unit) {
             }
             state.error?.let { ErrorCard(it, onRetry = { vm.refresh() }) }
             state.status?.let { status ->
+                CrowdSecSummaryCard(status.crowdSec, busy, onOpen = onOpenCrowdSec)
+                state.unattended?.let { u ->
+                    UnattendedUpgradesCard(
+                        status = u,
+                        busy = busy,
+                        onConfigure = { vm.configureUnattended(it) },
+                        onDisable = { vm.disableUnattended() },
+                        onDryRun = { vm.dryRunUnattended() },
+                        onRunNow = { vm.runUnattendedNow() },
+                    )
+                }
                 PingCard(status, busy, onSet = { disabled, ipv6 -> vm.setPing(disabled, ipv6) })
                 SshPortCard(status, busy, onChange = { port, closeOld -> confirmPort = port to closeOld })
             }
@@ -115,6 +130,182 @@ fun SecurityScreen(serverId: String, onBack: () -> Unit) {
             },
             dismissButton = { TextButton(onClick = { confirmPort = null }) { Text("Отмена") } },
         )
+    }
+}
+
+@Composable
+private fun CrowdSecSummaryCard(summary: CrowdSecSummary, busy: Boolean, onOpen: () -> Unit) {
+    SectionCard(title = "CrowdSec", icon = Icons.Filled.Shield) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            StatusDot(
+                when {
+                    summary.active -> StatusColors.ok
+                    summary.installed -> StatusColors.warn
+                    else -> StatusColors.bad
+                },
+            )
+            Spacer(Modifier.width(8.dp))
+            Text(
+                when {
+                    summary.active -> "Активен (bouncer работает · локальных банов: ${summary.activeBans})"
+                    summary.installed -> "Установлен (engine: ${summary.engineState}, bouncer: ${summary.bouncerState})"
+                    else -> "Не установлен"
+                },
+                style = MaterialTheme.typography.bodyLarge,
+            )
+        }
+        Spacer(Modifier.height(6.dp))
+        Text(
+            "Защита от SSH-брутфорса и веб-атак, управление банами, белым списком, коллекциями и согласование с PortBind / PortBind6.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Spacer(Modifier.height(8.dp))
+        Button(onClick = onOpen, enabled = !busy, modifier = Modifier.fillMaxWidth()) {
+            Text(if (summary.installed) "Управление CrowdSec" else "Установить и настроить CrowdSec")
+        }
+    }
+}
+
+@Composable
+private fun UnattendedUpgradesCard(
+    status: UnattendedStatus,
+    busy: Boolean,
+    onConfigure: (UnattendedConfig) -> Unit,
+    onDisable: () -> Unit,
+    onDryRun: () -> Unit,
+    onRunNow: () -> Unit,
+) {
+    var includeUpdates by rememberSaveable(status.distroId) { mutableStateOf(true) }
+    var includeCrowdSec by rememberSaveable(status.crowdSecOrigin) { mutableStateOf(true) }
+    var cleanUnused by rememberSaveable(status.cleanUnused) { mutableStateOf(if (status.installed) status.cleanUnused else true) }
+    var autoReboot by rememberSaveable(status.autoReboot) { mutableStateOf(status.autoReboot) }
+    var rebootTime by rememberSaveable(status.rebootTime) { mutableStateOf(status.rebootTime.ifEmpty { "04:00" }) }
+    var showLog by rememberSaveable { mutableStateOf(false) }
+
+    val timeOk = !autoReboot || rebootTime.matches(Regex("^[0-2][0-9]:[0-5][0-9]$"))
+
+    SectionCard(
+        title = "Автообновления (Unattended Upgrades)",
+        icon = Icons.Filled.SystemUpdate,
+        trailing = {
+            if (status.lastLog.isNotBlank()) {
+                TextButton(onClick = { showLog = !showLog }) { Text(if (showLog) "Скрыть лог" else "Лог") }
+            }
+        },
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            StatusDot(
+                when {
+                    status.enabled -> StatusColors.ok
+                    status.installed -> StatusColors.warn
+                    else -> StatusColors.bad
+                },
+            )
+            Spacer(Modifier.width(8.dp))
+            Text(
+                when {
+                    !status.supported -> "Дистрибутив не поддерживается (${status.distroPretty})"
+                    status.enabled -> "Включены (${if (status.backend == "dnf") "dnf-automatic" else "unattended-upgrades"})"
+                    status.installed -> "Установлены, но выключены"
+                    else -> "Не установлены"
+                },
+                style = MaterialTheme.typography.bodyLarge,
+            )
+        }
+        Spacer(Modifier.height(6.dp))
+        if (status.distroPretty.isNotBlank()) LabeledValue("Система", status.distroPretty)
+        if (status.nextRun.isNotBlank()) LabeledValue("След. запуск", status.nextRun)
+        if (status.rebootRequired) {
+            Text(
+                "Требуется перезагрузка сервера для применения обновлённого ядра (/var/run/reboot-required).",
+                style = MaterialTheme.typography.bodySmall,
+                color = StatusColors.warn,
+            )
+        }
+
+        if (showLog && status.lastLog.isNotBlank()) {
+            Spacer(Modifier.height(6.dp))
+            OutputBlock(status.lastLog, maxLines = 15)
+        }
+
+        if (status.supported) {
+            Spacer(Modifier.height(6.dp))
+            if (status.backend == "apt") {
+                Row(
+                    Modifier.fillMaxWidth().clickable { includeUpdates = !includeUpdates },
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Checkbox(checked = includeUpdates, onCheckedChange = { includeUpdates = it })
+                    Text("Включать обновления -updates (помимо -security)", style = MaterialTheme.typography.bodyMedium)
+                }
+                Row(
+                    Modifier.fillMaxWidth().clickable { includeCrowdSec = !includeCrowdSec },
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Checkbox(checked = includeCrowdSec, onCheckedChange = { includeCrowdSec = it })
+                    Text("Автообновлять репозиторий CrowdSec", style = MaterialTheme.typography.bodyMedium)
+                }
+                Row(
+                    Modifier.fillMaxWidth().clickable { cleanUnused = !cleanUnused },
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Checkbox(checked = cleanUnused, onCheckedChange = { cleanUnused = it })
+                    Text("Удалять старые ядра и неиспользуемые пакеты", style = MaterialTheme.typography.bodyMedium)
+                }
+            }
+            Row(
+                Modifier.fillMaxWidth().clickable { autoReboot = !autoReboot },
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Checkbox(checked = autoReboot, onCheckedChange = { autoReboot = it })
+                Text("Автоперезагрузка при обновлении ядра", style = MaterialTheme.typography.bodyMedium)
+            }
+            if (autoReboot && status.backend == "apt") {
+                OutlinedTextField(
+                    value = rebootTime,
+                    onValueChange = { rebootTime = it.trim().take(5) },
+                    label = { Text("Время перезагрузки (ЧЧ:ММ)") },
+                    singleLine = true,
+                    isError = !timeOk,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+            Spacer(Modifier.height(8.dp))
+            ChipRow {
+                Button(
+                    onClick = {
+                        onConfigure(
+                            UnattendedConfig(
+                                includeUpdates = includeUpdates,
+                                includeCrowdSec = includeCrowdSec,
+                                cleanUnused = cleanUnused,
+                                autoReboot = autoReboot,
+                                rebootTime = rebootTime,
+                            ),
+                        )
+                    },
+                    enabled = !busy && timeOk,
+                ) { Text(if (status.enabled) "Сохранить настройки" else "Настроить и включить") }
+                if (status.installed) {
+                    OutlinedButton(onClick = onDryRun, enabled = !busy) { Text("Тест") }
+                    OutlinedButton(onClick = onRunNow, enabled = !busy) { Text("Обновить сейчас") }
+                }
+                if (status.enabled) {
+                    OutlinedButton(onClick = onDisable, enabled = !busy) { Text("Выключить") }
+                }
+            }
+            Spacer(Modifier.height(4.dp))
+            Text(
+                if (status.backend == "apt") {
+                    "Настройки сохраняются в /etc/apt/apt.conf.d/20auto-upgrades и 52unattended-upgrades-local без конфликтов при обновлениях."
+                } else {
+                    "Настраивается dnf-automatic (upgrade_type = security) и системный таймер."
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
     }
 }
 

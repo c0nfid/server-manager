@@ -15,6 +15,7 @@ import com.srvmanager.app.ui.kopia.KopiaScreen
 import com.srvmanager.app.ui.monitor.MonitorScreen
 import com.srvmanager.app.ui.portbind.PortBindScreen
 import com.srvmanager.app.ui.procs.ProcessesScreen
+import com.srvmanager.app.ui.security.CrowdSecScreen
 import com.srvmanager.app.ui.security.SecurityScreen
 import com.srvmanager.app.ui.servers.KeySetupScreen
 import com.srvmanager.app.ui.servers.ServerDetailScreen
@@ -96,7 +97,15 @@ fun AppNav() {
             PortBindScreen(serverId = entry.arguments?.getString("id").orEmpty(), onBack = { nav.back() })
         }
         composable("server/{id}/security") { entry ->
-            SecurityScreen(serverId = entry.arguments?.getString("id").orEmpty(), onBack = { nav.back() })
+            val id = entry.arguments?.getString("id").orEmpty()
+            SecurityScreen(
+                serverId = id,
+                onBack = { nav.back() },
+                onOpenCrowdSec = { nav.navigate("server/$id/security/crowdsec") },
+            )
+        }
+        composable("server/{id}/security/crowdsec") { entry ->
+            CrowdSecScreen(serverId = entry.arguments?.getString("id").orEmpty(), onBack = { nav.back() })
         }
         composable("server/{id}/ufw") { entry ->
             UfwScreen(serverId = entry.arguments?.getString("id").orEmpty(), onBack = { nav.back() })

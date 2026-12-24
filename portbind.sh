@@ -176,6 +176,9 @@ commit() {
     nft -f "$WORK/new.nft"
     mv -f -- "$candidate" "$DB"
     COMMITTED=1
+    if [[ -x /usr/local/sbin/srvmgr-crowdsec-portbind-sync ]]; then
+        /usr/local/sbin/srvmgr-crowdsec-portbind-sync --quiet 2>/dev/null || true
+    fi
     printf 'Правила сохранены и применены.\n'
 }
 add_rule() {
@@ -187,6 +190,9 @@ add_rule() {
     proto=${proto,,}
     [[ $proto == tcp || $proto == udp || $proto == both ]] || die 'Протокол: tcp, udp или both.'
     awk -F '\t' -v p="$p" '$1 == p {found=1} END {exit !found}' "$DB" && die "Порт $p уже занят записью. Сначала удалите ее."
+    if compgen -G "/etc/systemd/system/portbind6-$p-*.service" >/dev/null 2>&1; then
+        die "Порт $p уже занят записью portbind6 (IPv4 -> IPv6)."
+    fi
     [[ $bh == '*' ]] || bh=$(host "$bh") || die 'Входной адрес: *, IPv4 или домен.'
     bi=$(resolve "$bh") || die "Не удалось определить IPv4: $bh"
     di=$(resolve "$dh") || die "Не удалось определить IPv4: $dh"
@@ -319,7 +325,7 @@ run_menu() {
 main() {
     case ${1:-} in
         help|-h|--help) usage; return 0 ;;
-        --version) printf 'portbind 1.0.1\n'; return 0 ;;
+        --version) printf 'portbind 1.0.2\n'; return 0 ;;
     esac
     ((BASH_VERSINFO[0] > 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 4))) || die 'Нужен Bash 4.4+.'
     ((EUID == 0)) || die 'Запустите через sudo.'

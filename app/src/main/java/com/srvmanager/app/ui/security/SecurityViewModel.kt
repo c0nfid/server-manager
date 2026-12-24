@@ -5,6 +5,8 @@ import androidx.lifecycle.viewModelScope
 import com.srvmanager.app.Graph
 import com.srvmanager.app.security.SecurityClient
 import com.srvmanager.app.security.SecurityStatus
+import com.srvmanager.app.security.UnattendedConfig
+import com.srvmanager.app.security.UnattendedStatus
 import com.srvmanager.app.ssh.SshManager
 import com.srvmanager.app.ssh.friendlyMessage
 import com.srvmanager.app.ui.common.Step
@@ -20,6 +22,7 @@ class SecurityViewModel(private val serverId: String) : ViewModel() {
         val loading: Boolean = true,
         val busy: String? = null,
         val status: SecurityStatus? = null,
+        val unattended: UnattendedStatus? = null,
         val error: Throwable? = null,
         val steps: List<Step> = emptyList(),
     )
@@ -37,7 +40,8 @@ class SecurityViewModel(private val serverId: String) : ViewModel() {
         viewModelScope.launch {
             try {
                 val status = client.status()
-                _state.update { it.copy(loading = false, status = status) }
+                val unattended = runCatching { client.unattendedStatus() }.getOrNull()
+                _state.update { it.copy(loading = false, status = status, unattended = unattended) }
             } catch (e: Exception) {
                 _state.update { it.copy(loading = false, error = e) }
             }
@@ -70,6 +74,62 @@ class SecurityViewModel(private val serverId: String) : ViewModel() {
             step(if (disabled) "Отключение ответа на ping" else "Включение ответа на ping", null)
             try {
                 val r = client.setPing(disabled, ipv6)
+                finishStep(r.ok, r.combined)
+            } catch (e: Exception) {
+                finishStep(false, e.friendlyMessage())
+            }
+            end()
+        }
+    }
+
+    fun configureUnattended(config: UnattendedConfig) {
+        if (!begin("Настройка Unattended Upgrades")) return
+        Graph.appScope.launch {
+            step("Установка и настройка автоматических обновлений безопасности", null)
+            try {
+                val r = client.configureUnattended(config)
+                finishStep(r.ok, r.combined)
+            } catch (e: Exception) {
+                finishStep(false, e.friendlyMessage())
+            }
+            end()
+        }
+    }
+
+    fun disableUnattended() {
+        if (!begin("Отключение Unattended Upgrades")) return
+        Graph.appScope.launch {
+            step("Отключение автоустановки обновлений", null)
+            try {
+                val r = client.disableUnattended()
+                finishStep(r.ok, r.combined)
+            } catch (e: Exception) {
+                finishStep(false, e.friendlyMessage())
+            }
+            end()
+        }
+    }
+
+    fun dryRunUnattended() {
+        if (!begin("Тест Unattended Upgrades (--dry-run)")) return
+        Graph.appScope.launch {
+            step("Проверка unattended-upgrade --dry-run", null)
+            try {
+                val r = client.dryRunUnattended()
+                finishStep(r.ok, r.combined)
+            } catch (e: Exception) {
+                finishStep(false, e.friendlyMessage())
+            }
+            end()
+        }
+    }
+
+    fun runUnattendedNow() {
+        if (!begin("Установка обновлений безопасности")) return
+        Graph.appScope.launch {
+            step("Запуск unattended-upgrade", null)
+            try {
+                val r = client.runUnattendedNow()
                 finishStep(r.ok, r.combined)
             } catch (e: Exception) {
                 finishStep(false, e.friendlyMessage())

@@ -17,10 +17,14 @@ data class Ipv6Status(
     /** ok / local / none */
     val status: String,
     val moduleVersion: String,
+    val realm: Boolean,
     val socat: Boolean,
+    val legacyUnits: Int = 0,
 ) {
     val available: Boolean get() = status == "ok" || status == "local"
-    val ready: Boolean get() = moduleVersion.isNotEmpty() && socat
+    val ready: Boolean get() = moduleVersion.isNotEmpty() && realm
+    val updateAvailable: Boolean
+        get() = moduleVersion.isNotEmpty() && moduleVersion != PortBind6Client.bundledVersion
 
     val summary: String
         get() = when {
@@ -74,8 +78,15 @@ class PortBind6Client(private val serverId: String) {
 
     suspend fun delete(inPort: Int): ExecResult = cli("delete", inPort.toString())
 
+    suspend fun migrate(): ExecResult = cli("migrate")
+
     companion object {
         const val BINARY = "/usr/local/sbin/portbind6"
+
+        val bundledVersion: String by lazy {
+            val text = Graph.app.assets.open("portbind/portbind6.sh").use { String(it.readBytes(), Charsets.UTF_8) }
+            Regex("^VERSION=(\\d+\\.\\d+\\.\\d+)", RegexOption.MULTILINE).find(text)?.groupValues?.get(1) ?: "2.0.0"
+        }
 
         fun parseStatus(output: String): Ipv6Status {
             val kv = output.lines().filter { '=' in it }.associate { it.substringBefore('=') to it.substringAfter('=').trim() }
@@ -85,7 +96,9 @@ class PortBind6Client(private val serverId: String) {
                 defaultRoute = kv["ROUTE"] == "yes",
                 status = kv["STATUS"] ?: "none",
                 moduleVersion = kv["MODULE"].orEmpty(),
+                realm = kv["REALM"] == "yes",
                 socat = kv["SOCAT"] == "yes",
+                legacyUnits = kv["LEGACY"]?.toIntOrNull() ?: 0,
             )
         }
 

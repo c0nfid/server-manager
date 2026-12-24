@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # portbind6: перенаправление входящих IPv4-соединений на IPv6-адрес по порту.
-# NAT в nftables не переводит IPv4 в IPv6, поэтому используется прокси socat:
+# NAT в nftables не переводит IPv4 в IPv6, поэтому используется однопроцессный прокси realm:
 # на каждую запись и протокол создаётся свой systemd-юнит. Юниты и есть хранилище записей.
 set -Eeuo pipefail
 export LC_ALL=C
-export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 umask 022
-VERSION=1.0.0
+VERSION=2.0.0
 UNITS=/etc/systemd/system
 PB4_DB=/var/lib/portbind/rules.tsv
 LOCK=/run/portbind6.lock
@@ -15,11 +15,12 @@ CREATED=()
 die() { printf 'Ошибка: %s\n' "$*" >&2; exit 1; }
 usage() {
     cat <<'EOF'
-portbind6 — перенаправление входящих IPv4 TCP/UDP на IPv6.
+portbind6 — перенаправление входящих IPv4 TCP/UDP на IPv6 (realm).
 
   portbind6 add IN_PORT HOST OUT_PORT [tcp|udp|both] [BIND_IPv4]
   portbind6 list              TSV: порт, протокол, вход, цель, выходной порт, состояние
   portbind6 delete IN_PORT
+  portbind6 migrate           перевести старые юниты socat на realm
   portbind6 version
 
 HOST: IPv6-адрес или домен с AAAA-записью. BIND_IPv4: адрес сервера или '*'.
@@ -49,21 +50,33 @@ require_ipv6() {
         die 'IPv6 на сервере отключён или не поддерживается ядром.'
     ip -6 route get "$1" >/dev/null 2>&1 || die "IPv6 недоступен: нет маршрута до $1"
 }
+sync_crowdsec() {
+    if [[ -x /usr/local/sbin/srvmgr-crowdsec-portbind-sync ]]; then
+        /usr/local/sbin/srvmgr-crowdsec-portbind-sync --quiet 2>/dev/null || true
+    fi
+}
 units_of() { compgen -G "$UNITS/portbind6-$1-*.service" || true; }
 write_unit() {
-    local p=$1 proto=$2 bind=$3 name=$4 out=$5 target=$4 listen connect opts socat
-    socat=$(command -v socat)
+    local p=$1 proto=$2 bind=$3 name=$4 out=$5 target=$4 listen_ip exec_cmd tasks_max realm
     [[ $name != *:* ]] || target="[$name]"
-    opts="reuseaddr,fork,max-children=512"
-    [[ $bind == '*' ]] || opts+=",bind=$bind"
-    if [[ $proto == tcp ]]; then
-        listen="TCP4-LISTEN:$p,$opts"
-        connect="TCP6:$target:$out,connect-timeout=10"
+    realm=$(command -v realm || true)
+    listen_ip=0.0.0.0
+    [[ $bind == '*' ]] || listen_ip=$bind
+    if [[ $proto == udp ]]; then
+        [[ -n $realm ]] || die 'Не установлен realm (требуется для однопроцессного UDP).'
+        exec_cmd="$realm -u -t --udp-timeout 120 --dns-mode ipv6_only -l $listen_ip:$p -r $target:$out"
+        tasks_max=64
+    elif [[ -n $realm ]]; then
+        exec_cmd="$realm --tcp-timeout 10 --dns-mode ipv6_only -l $listen_ip:$p -r $target:$out"
+        tasks_max=64
     else
-        # -T: закрыть UDP-сессию после 120 секунд тишины.
-        socat+=' -T 120'
-        listen="UDP4-LISTEN:$p,$opts"
-        connect="UDP6:$target:$out"
+        local socat opts
+        socat=$(command -v socat || true)
+        [[ -n $socat ]] || die 'Не установлен realm (или socat для TCP).'
+        opts="reuseaddr,fork,max-children=512"
+        [[ $bind == '*' ]] || opts+=",bind=$bind"
+        exec_cmd="$socat TCP4-LISTEN:$p,$opts TCP6:$target:$out,connect-timeout=10"
+        tasks_max=1100
     fi
     CREATED+=("portbind6-$p-$proto.service")
     cat > "$UNITS/portbind6-$p-$proto.service" <<EOF
@@ -71,18 +84,19 @@ write_unit() {
 [Unit]
 Description=portbind6 $proto :$p -> $target:$out
 Wants=network-online.target
-After=network-online.target
+After=network-online.target crowdsec-firewall-bouncer.service
 StartLimitIntervalSec=0
 
 [Service]
-ExecStart=$socat $listen $connect
+ExecStart=$exec_cmd
 Restart=always
 RestartSec=3
 DynamicUser=yes
 AmbientCapabilities=CAP_NET_BIND_SERVICE
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 NoNewPrivileges=yes
-TasksMax=1100
+LimitNOFILE=65536
+TasksMax=$tasks_max
 
 [Install]
 WantedBy=multi-user.target
@@ -110,7 +124,7 @@ add_rule() {
     proto=${proto,,}
     [[ $proto == tcp || $proto == udp || $proto == both ]] || die 'Протокол: tcp, udp или both.'
     [[ $bind == '*' ]] || ipv4 "$bind" || die 'Входной адрес: * или IPv4 этого сервера.'
-    command -v socat >/dev/null || die 'Не установлен socat.'
+    command -v realm >/dev/null || die 'Не установлен realm. Переустановите модуль portbind6.'
     name=${name#[}; name=${name%]}
     if [[ $name == *:* ]]; then
         usable6 "$name" || die 'Недопустимый IPv6-адрес цели.'
@@ -144,6 +158,7 @@ add_rule() {
         systemctl is-active --quiet "$unit" || die "$unit завершился: journalctl -u $unit"
     done
     CREATED=()
+    sync_crowdsec
     printf 'Добавлено: IPv4 :%s (%s) → [%s]:%s\n' "$p" "$proto" "$name" "$out"
     if [[ $proto != udp ]] && ! timeout 5 bash -c 'exec 3<>"/dev/tcp/$1/$2"' _ "$ip" "$out" 2>/dev/null; then
         printf 'Предупреждение: [%s]:%s сейчас не отвечает по TCP.\n' "$ip" "$out"
@@ -177,7 +192,36 @@ delete_rule() {
     while read -r file; do [[ -z $file ]] || found+=("${file##*/}"); done <<< "$(units_of "$p")"
     ((${#found[@]})) || die "Порт $p отсутствует."
     remove_units "${found[@]}"
+    sync_crowdsec
     printf 'Удалено перенаправление порта %s.\n' "$p"
+}
+migrate_units() {
+    command -v realm >/dev/null || die 'Не установлен realm.'
+    local file unit p proto bind name out count=0
+    local -a migrated=()
+    for file in "$UNITS"/portbind6-*.service; do
+        [[ -f $file ]] || continue
+        grep -q '^ExecStart=.*socat' "$file" || continue
+        read -r _ _ p proto bind name out < "$file"
+        [[ -n $p && -n $proto && -n $bind && -n $name && -n $out ]] || continue
+        unit=${file##*/}
+        CREATED=()
+        write_unit "$p" "$proto" "$bind" "$name" "$out"
+        migrated+=("$unit")
+        count=$((count + 1))
+    done
+    CREATED=()
+    if ((count == 0)); then
+        printf 'Все юниты portbind6 уже используют realm.\n'
+        return 0
+    fi
+    systemctl daemon-reload
+    for unit in "${migrated[@]}"; do
+        systemctl restart "$unit"
+        systemctl is-active --quiet "$unit" || die "$unit не запустился после миграции: journalctl -u $unit"
+    done
+    sync_crowdsec
+    printf 'Переведено на realm юнитов: %d\n' "$count"
 }
 main() {
     local command=${1:-help}
@@ -194,6 +238,7 @@ main() {
         add) add_rule "$@" ;;
         list) list_rules ;;
         delete) delete_rule "$@" ;;
+        migrate) migrate_units ;;
         *) die "Неизвестная команда: $command (см. help)" ;;
     esac
 }

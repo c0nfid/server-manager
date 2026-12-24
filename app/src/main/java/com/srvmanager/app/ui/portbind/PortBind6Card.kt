@@ -53,7 +53,7 @@ fun PortBind6Card(serverId: String) {
     var deleting by remember { mutableStateOf<Port6Rule?>(null) }
     val status = state.status
 
-    SectionCard(title = "IPv4 → IPv6", icon = Icons.Filled.Router) {
+    SectionCard(title = "IPv4 → IPv6 (realm)", icon = Icons.Filled.Router) {
         if (state.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
         Row(verticalAlignment = Alignment.CenterVertically) {
             StatusDot(
@@ -66,6 +66,15 @@ fun PortBind6Card(serverId: String) {
             Spacer(Modifier.width(8.dp))
             Text(status?.summary ?: "IPv6 ещё не проверен", style = MaterialTheme.typography.bodyMedium)
         }
+        if (status != null && status.moduleVersion.isNotEmpty()) {
+            Spacer(Modifier.height(4.dp))
+            Text(
+                "Модуль v${status.moduleVersion} · realm: ${if (status.realm) "установлен" else "нет"}" +
+                    if (status.legacyUnits > 0) " · устаревших socat-юнитов: ${status.legacyUnits}" else "",
+                style = MaterialTheme.typography.bodySmall,
+                color = if (status.legacyUnits > 0 || !status.realm) StatusColors.warn else MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
         Spacer(Modifier.height(8.dp))
         ChipRow {
             OutlinedButton(onClick = { vm.check() }, enabled = !state.busy) { Text("Проверить IPv6") }
@@ -73,8 +82,17 @@ fun PortBind6Card(serverId: String) {
                 if (status.ready) {
                     Button(onClick = { adding = true }, enabled = !state.busy) { Text("Добавить") }
                 }
+                if (status.ready && status.legacyUnits > 0 && !status.updateAvailable) {
+                    OutlinedButton(onClick = { vm.migrate() }, enabled = !state.busy) { Text("Мигрировать на realm") }
+                }
                 OutlinedButton(onClick = { vm.install() }, enabled = !state.busy) {
-                    Text(if (status.ready) "Переустановить" else "Установить модуль (socat)")
+                    Text(
+                        when {
+                            !status.ready -> "Установить модуль (realm)"
+                            status.updateAvailable -> "Обновить до ${PortBind6Client.bundledVersion}"
+                            else -> "Переустановить"
+                        },
+                    )
                 }
             }
         }
