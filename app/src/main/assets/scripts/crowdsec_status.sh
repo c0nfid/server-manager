@@ -13,6 +13,13 @@ if command -v nft >/dev/null 2>&1; then echo yes; else echo no; fi
 echo '@@INSTALLED'
 if command -v cscli >/dev/null 2>&1; then echo yes; else echo no; fi
 
+echo '@@INSTALLING'
+if ps -eo args 2>/dev/null | grep -E 'install\.crowdsec\.net|(apt-get|dpkg|dnf|yum)[[:space:]].*crowdsec' | grep -qv grep; then
+  echo yes
+else
+  echo no
+fi
+
 if command -v cscli >/dev/null 2>&1; then
   echo '@@VERSION'
   cscli version 2>/dev/null | sed -n 's/^version:[[:space:]]*//p' | head -n 1
@@ -90,6 +97,63 @@ if command -v cscli >/dev/null 2>&1; then
   echo "long_bf=$([ -f /etc/crowdsec/scenarios/local-ssh-long-bf.yaml ] && echo yes || echo no)"
   echo "ipv6_to_range=$(cscli postoverflows list -o raw 2>/dev/null | grep -q '^crowdsecurity/ipv6_to_range,enabled' && echo yes || echo no)"
   echo "docker_logs=$(cscli parsers list -o raw 2>/dev/null | grep -q '^crowdsecurity/docker-logs,enabled' && echo yes || echo no)"
+
+  echo '@@DOCKER_NGINX'
+  HAS_DOCKER=$(command -v docker >/dev/null 2>&1 && echo yes || echo no)
+  echo "docker=$HAS_DOCKER"
+  BNC_DOCKER_OK=no
+  if [ -f "$CFG" ]; then
+    if [ "${MODE:-}" = "nftables" ] && [ "${HAS_FWD:-no}" = "yes" ]; then
+      BNC_DOCKER_OK=yes
+    elif [ "${MODE:-}" = "iptables" ]; then
+      IPT_BLK=$(awk '/^iptables_chains:/{f=1; next} f && /^[^[:space:]#-]/ {f=0} f {print}' "$CFG")
+      printf '%s\n' "$IPT_BLK" | grep -qE '^[[:space:]]*-[[:space:]]*DOCKER-USER([[:space:]]|$)' && BNC_DOCKER_OK=yes
+    fi
+  fi
+  echo "bouncer_docker_ok=$BNC_DOCKER_OK"
+  echo "docker_whitelist=$([ -f /etc/crowdsec/parsers/s02-enrich/03-docker-whitelist.yaml ] && echo yes || echo no)"
+  echo "nginx_collection=$(cscli collections list -o raw 2>/dev/null | grep -q '^crowdsecurity/nginx,enabled' && echo yes || echo no)"
+  ACQ=/etc/crowdsec/acquis.d/20-nginx-docker.yaml
+  ACQ_MODE=none
+  ACQ_TARGET=""
+  if [ -f "$ACQ" ]; then
+    if grep -qE '^[[:space:]]*source:[[:space:]]*docker' "$ACQ"; then
+      ACQ_MODE=docker
+      ACQ_TARGET=$(awk '/^[[:space:]]*-[[:space:]]*/ {gsub(/^[[:space:]]*-[[:space:]]*|[[:space:]"\x27]/,""); if ($0 != "") {print; exit}}' "$ACQ")
+    else
+      ACQ_MODE=file
+      ACQ_TARGET=$(awk '/^[[:space:]]*-[[:space:]]*/ {gsub(/^[[:space:]]*-[[:space:]]*|[[:space:]"\x27]/,""); if ($0 != "") {print; exit}}' "$ACQ")
+    fi
+  fi
+  echo "acquis_mode=$ACQ_MODE"
+  echo "acquis_target=$ACQ_TARGET"
+  echo "preset_sensitive=$([ -f /etc/crowdsec/scenarios/local-nginx-sensitive-paths.yaml ] && echo yes || echo no)"
+  echo "preset_scanner=$([ -f /etc/crowdsec/scenarios/local-nginx-404-403-scanner.yaml ] && echo yes || echo no)"
+  echo "preset_flood=$([ -f /etc/crowdsec/scenarios/local-nginx-http-flood.yaml ] && echo yes || echo no)"
+  echo "preset_auth_bf=$([ -f /etc/crowdsec/scenarios/local-nginx-auth-bf.yaml ] && echo yes || echo no)"
+  echo "preset_bad_methods=$([ -f /etc/crowdsec/scenarios/local-nginx-bad-methods.yaml ] && echo yes || echo no)"
+
+  echo '@@DOCKER_CONTAINERS'
+  if [ "$HAS_DOCKER" = "yes" ]; then
+    docker ps --format '{{.Names}}	{{.Image}}	{{.Ports}}' 2>/dev/null | head -n 40 || true
+  fi
+
+  echo '@@CUSTOM_FILTERS'
+  list_yaml() {
+    kind=$1; dir=$2; pat=$3
+    for f in "$dir"/$pat; do
+      [ -f "$f" ] || continue
+      bn=$(basename "$f")
+      sz=$(wc -c < "$f" 2>/dev/null | tr -d ' ')
+      printf '%s\t%s\t%s\t%s\n' "$kind" "$bn" "$f" "${sz:-0}"
+    done
+  }
+  list_yaml scenario /etc/crowdsec/scenarios 'local-*.yaml'
+  list_yaml parser_parse /etc/crowdsec/parsers/s01-parse 'local-*.yaml'
+  list_yaml parser_enrich /etc/crowdsec/parsers/s02-enrich 'local-*.yaml'
+  list_yaml postoverflow /etc/crowdsec/postoverflows/s01-whitelist 'local-*.yaml'
+  [ -f /etc/crowdsec/acquis.d/20-nginx-docker.yaml ] && printf 'acquis\t20-nginx-docker.yaml\t/etc/crowdsec/acquis.d/20-nginx-docker.yaml\t%s\n' "$(wc -c < /etc/crowdsec/acquis.d/20-nginx-docker.yaml 2>/dev/null | tr -d ' ')"
+  [ -f /etc/crowdsec/bouncers/crowdsec-firewall-bouncer.yaml ] && printf 'bouncer\tcrowdsec-firewall-bouncer.yaml\t/etc/crowdsec/bouncers/crowdsec-firewall-bouncer.yaml\t%s\n' "$(wc -c < /etc/crowdsec/bouncers/crowdsec-firewall-bouncer.yaml 2>/dev/null | tr -d ' ')"
 fi
 
 echo '@@PORTBIND'

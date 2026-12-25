@@ -62,6 +62,7 @@ import com.srvmanager.app.kopia.KopiaRepoStatus
 import com.srvmanager.app.kopia.KopiaServiceUnit
 import com.srvmanager.app.kopia.KopiaSnapshot
 import com.srvmanager.app.kopia.KopiaValidation
+import com.srvmanager.app.tasks.BgTask
 import com.srvmanager.app.ui.common.AppScaffold
 import com.srvmanager.app.ui.common.ChipRow
 import com.srvmanager.app.ui.common.ConfirmDialog
@@ -70,9 +71,9 @@ import com.srvmanager.app.ui.common.LabeledValue
 import com.srvmanager.app.ui.common.OutputBlock
 import com.srvmanager.app.ui.common.SectionCard
 import com.srvmanager.app.ui.common.StatusDot
-import com.srvmanager.app.ui.common.StepsCard
 import com.srvmanager.app.ui.common.TextInputDialog
 import com.srvmanager.app.ui.common.formatBytes
+import com.srvmanager.app.ui.tasks.ScopeTaskCard
 import com.srvmanager.app.ui.theme.StatusColors
 
 private data class KopiaConfirm(val title: String, val text: String, val destructive: Boolean, val action: () -> Unit)
@@ -156,8 +157,9 @@ fun KopiaScreen(serverId: String, onBack: () -> Unit) {
                 SnapshotBrowserContent(
                     browser = browser,
                     busy = busy,
-                    lastStep = state.lastStep,
-                    onDismissStep = { vm.dismissStep() },
+                    task = state.task,
+                    onDismissTask = { vm.dismissTask() },
+                    onCancelTask = { vm.cancelTask() },
                     modifier = Modifier.fillMaxSize().padding(padding),
                     onOpenDir = { vm.openBrowserDir(it) },
                     onRestoreDir = {
@@ -185,15 +187,16 @@ fun KopiaScreen(serverId: String, onBack: () -> Unit) {
                     contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 32.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    if (state.probing || state.loading || busy) {
+                    if (state.probing || state.loading) {
                         item { LinearProgressIndicator(Modifier.fillMaxWidth()) }
                     }
-                    state.lastStep?.let { step ->
+                    state.task?.let { task ->
                         item {
-                            Column {
-                                StepsCard(listOf(step), title = "Последнее действие")
-                                if (step.ok != null) TextButton(onClick = { vm.dismissStep() }) { Text("Скрыть") }
-                            }
+                            ScopeTaskCard(
+                                task = task,
+                                onDismiss = { vm.dismissTask() },
+                                onCancel = { vm.cancelTask() },
+                            )
                         }
                     }
                     if (server != null && !server.isRoot) {
@@ -804,8 +807,9 @@ private fun SnapshotActionsDialog(
 private fun SnapshotBrowserContent(
     browser: KopiaViewModel.BrowserState,
     busy: Boolean,
-    lastStep: com.srvmanager.app.ui.common.Step?,
-    onDismissStep: () -> Unit,
+    task: BgTask?,
+    onDismissTask: () -> Unit,
+    onCancelTask: () -> Unit,
     modifier: Modifier,
     onOpenDir: (KopiaDirEntry) -> Unit,
     onRestoreDir: () -> Unit,
@@ -813,12 +817,14 @@ private fun SnapshotBrowserContent(
     onRetry: () -> Unit,
 ) {
     Column(modifier) {
-        if (browser.loading || busy) LinearProgressIndicator(Modifier.fillMaxWidth())
-        if (lastStep != null) {
-            Column(Modifier.padding(horizontal = 16.dp, vertical = 6.dp)) {
-                StepsCard(listOf(lastStep), title = "Последнее действие")
-                if (lastStep.ok != null) TextButton(onClick = onDismissStep) { Text("Скрыть") }
-            }
+        if (browser.loading) LinearProgressIndicator(Modifier.fillMaxWidth())
+        if (task != null) {
+            ScopeTaskCard(
+                task = task,
+                onDismiss = onDismissTask,
+                onCancel = onCancelTask,
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+            )
         }
         Row(
             Modifier

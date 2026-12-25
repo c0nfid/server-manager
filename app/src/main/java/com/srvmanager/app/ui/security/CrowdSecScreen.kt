@@ -69,6 +69,7 @@ import com.srvmanager.app.crowdsec.CrowdSecLookupResult
 import com.srvmanager.app.crowdsec.CrowdSecPortBindCompat
 import com.srvmanager.app.crowdsec.CrowdSecStatus
 import com.srvmanager.app.crowdsec.CrowdSecValidation
+import com.srvmanager.app.crowdsec.CustomFilterEntry
 import com.srvmanager.app.crowdsec.HistoryAlert
 import com.srvmanager.app.crowdsec.countryFlag
 import com.srvmanager.app.crowdsec.shortScenario
@@ -80,8 +81,8 @@ import com.srvmanager.app.ui.common.LabeledValue
 import com.srvmanager.app.ui.common.OutputBlock
 import com.srvmanager.app.ui.common.SectionCard
 import com.srvmanager.app.ui.common.StatusDot
-import com.srvmanager.app.ui.common.StepsCard
 import com.srvmanager.app.ui.common.TextInputDialog
+import com.srvmanager.app.ui.tasks.ScopeTaskCard
 import com.srvmanager.app.ui.theme.StatusColors
 
 private sealed interface CsDialog {
@@ -95,6 +96,10 @@ private sealed interface CsDialog {
     data object Profile : CsDialog
     data object Enroll : CsDialog
     data object StopConfirm : CsDialog
+    data object NginxDockerSetup : CsDialog
+    data object NginxDockerRemove : CsDialog
+    data object NewFilter : CsDialog
+    data class DeleteFilter(val entry: CustomFilterEntry) : CsDialog
 }
 
 private val TABS = listOf("Обзор", "Баны", "Алерты", "Модули")
@@ -120,15 +125,8 @@ fun CrowdSecScreen(serverId: String, onBack: () -> Unit) {
         },
     ) { padding ->
         Column(Modifier.fillMaxSize().padding(padding)) {
-            if (state.loading || busy) {
+            if (state.loading) {
                 LinearProgressIndicator(Modifier.fillMaxWidth())
-                state.busy?.let {
-                    Text(
-                        "Выполняется: $it",
-                        style = MaterialTheme.typography.bodySmall,
-                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
-                    )
-                }
             }
 
             val status = state.status
@@ -155,8 +153,12 @@ fun CrowdSecScreen(serverId: String, onBack: () -> Unit) {
                     .padding(16.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
+                ScopeTaskCard(
+                    task = state.task,
+                    onDismiss = { vm.dismissTask() },
+                    onCancel = { vm.cancelTask() },
+                )
                 state.error?.let { ErrorCard(it, onRetry = { vm.refresh() }) }
-                if (state.steps.isNotEmpty()) StepsCard(state.steps, title = "Последняя операция")
 
                 if (status != null) {
                     if (!status.installed) {
@@ -214,6 +216,13 @@ fun CrowdSecScreen(serverId: String, onBack: () -> Unit) {
                             else -> ModulesTab(
                                 status = status,
                                 busy = busy,
+                                onFixDockerBouncer = { vm.fixDockerBouncer() },
+                                onOpenNginxSetup = { dialog = CsDialog.NginxDockerSetup },
+                                onRemoveNginxAcquis = { dialog = CsDialog.NginxDockerRemove },
+                                onToggleNginxPreset = { preset, label, enabled -> vm.setNginxPreset(preset, label, enabled) },
+                                onNewFilter = { dialog = CsDialog.NewFilter },
+                                onEditFilter = { vm.openFilter(it) },
+                                onDeleteFilter = { dialog = CsDialog.DeleteFilter(it) },
                                 onToggleLongBf = { vm.setLongBf(it) },
                                 onToggleIpv6Range = { vm.setIpv6ToRange(it) },
                                 onToggleDockerLogs = { vm.setDockerLogs(it) },
@@ -303,7 +312,43 @@ fun CrowdSecScreen(serverId: String, onBack: () -> Unit) {
             onConfirm = { vm.stop() },
             onDismiss = { dialog = null },
         )
+        CsDialog.NginxDockerSetup -> NginxDockerSetupDialog(
+            containers = state.status?.dockerContainers.orEmpty(),
+            currentMode = state.status?.nginxDocker?.acquisMode ?: "none",
+            currentTarget = state.status?.nginxDocker?.acquisTarget.orEmpty(),
+            onDismiss = { dialog = null },
+            onConfirm = { mode, target -> vm.setupNginxDocker(mode, target) },
+        )
+        CsDialog.NginxDockerRemove -> ConfirmDialog(
+            title = "Отключить сбор логов Nginx Docker?",
+            text = "Файл /etc/crowdsec/acquis.d/20-nginx-docker.yaml будет удалён, а CrowdSec перезагружен.",
+            confirmText = "Отключить",
+            destructive = true,
+            onConfirm = { vm.removeNginxDocker() },
+            onDismiss = { dialog = null },
+        )
+        CsDialog.NewFilter -> NewCustomFilterDialog(
+            onDismiss = { dialog = null },
+            onCreate = { kind, name, yaml -> vm.openNewFilter(kind, name, yaml) },
+        )
+        is CsDialog.DeleteFilter -> ConfirmDialog(
+            title = "Удалить фильтр ${d.entry.name}?",
+            text = "Файл ${d.entry.path} будет удалён, а CrowdSec проверен (crowdsec -t) и перезагружен.",
+            confirmText = "Удалить",
+            destructive = true,
+            onConfirm = { vm.deleteFilter(d.entry) },
+            onDismiss = { dialog = null },
+        )
         null -> Unit
+    }
+
+    state.filterEditor?.let { editor ->
+        FilterEditorDialog(
+            editor = editor,
+            busy = busy,
+            onDismiss = { vm.closeFilterEditor() },
+            onSave = { kind, name, content -> vm.saveFilter(kind, name, content) },
+        )
     }
 }
 
@@ -728,6 +773,13 @@ private fun AlertsTab(
 private fun ModulesTab(
     status: CrowdSecStatus,
     busy: Boolean,
+    onFixDockerBouncer: () -> Unit,
+    onOpenNginxSetup: () -> Unit,
+    onRemoveNginxAcquis: () -> Unit,
+    onToggleNginxPreset: (String, String, Boolean) -> Unit,
+    onNewFilter: () -> Unit,
+    onEditFilter: (CustomFilterEntry) -> Unit,
+    onDeleteFilter: (CustomFilterEntry) -> Unit,
     onToggleLongBf: (Boolean) -> Unit,
     onToggleIpv6Range: (Boolean) -> Unit,
     onToggleDockerLogs: (Boolean) -> Unit,
@@ -736,6 +788,21 @@ private fun ModulesTab(
     onAddCustomCollection: () -> Unit,
     onRemoveCollection: (String) -> Unit,
 ) {
+    NginxDockerCard(
+        status = status,
+        busy = busy,
+        onFixDockerBouncer = onFixDockerBouncer,
+        onOpenNginxSetup = onOpenNginxSetup,
+        onRemoveNginxAcquis = onRemoveNginxAcquis,
+        onTogglePreset = onToggleNginxPreset,
+    )
+    CustomFiltersCard(
+        filters = status.customFilters,
+        busy = busy,
+        onNewFilter = onNewFilter,
+        onEditFilter = onEditFilter,
+        onDeleteFilter = onDeleteFilter,
+    )
     ExtendedModulesCard(status, busy, onToggleLongBf, onToggleIpv6Range, onToggleDockerLogs)
     PortBindCompatCard(status.portBind, busy, onSync = onSyncPortBind)
     CollectionsCard(status, busy, onInstallCollection, onAddCustomCollection, onRemoveCollection)
@@ -752,8 +819,24 @@ private fun CrowdSecInstallCard(
     var longBf by rememberSaveable { mutableStateOf(true) }
     var ipv6Range by rememberSaveable { mutableStateOf(true) }
     var syncPortBind by rememberSaveable { mutableStateOf(true) }
+    val installing = busy || status.installingOnServer
 
-    SectionCard(title = "CrowdSec не установлен", icon = Icons.Filled.Shield) {
+    SectionCard(
+        title = if (installing) "Идёт установка CrowdSec…" else "CrowdSec не установлен",
+        icon = Icons.Filled.Shield,
+    ) {
+        if (installing) {
+            Text(
+                if (busy) {
+                    "Установка выполняется в фоне — следите за живым выводом в карточке выше. Вы можете уйти с экрана и вернуться позже."
+                } else {
+                    "На сервере уже обнаружен запущенный процесс установки CrowdSec (apt/dpkg/install.crowdsec.net). Дождитесь завершения и нажмите «Обновить»."
+                },
+                style = MaterialTheme.typography.bodyMedium,
+                color = StatusColors.warn,
+            )
+            Spacer(Modifier.height(8.dp))
+        }
         Text(
             "CrowdSec анализирует логи (SSH, веб-серверы и др.) и блокирует атакующих через " +
                 (if (status.hasNft) "nftables (crowdsec-firewall-bouncer-nftables)" else "iptables") +
@@ -765,43 +848,43 @@ private fun CrowdSecInstallCard(
         Spacer(Modifier.height(4.dp))
         ChipRow {
             listOf(4 to "4ч", 24 to "24ч", 72 to "72ч", 168 to "7д").forEach { (h, label) ->
-                FilterChip(selected = banHours == h, onClick = { banHours = h }, label = { Text(label) })
+                FilterChip(selected = banHours == h, onClick = { banHours = h }, label = { Text(label) }, enabled = !installing)
             }
         }
         Row(
-            Modifier.fillMaxWidth().clickable { escalate = !escalate },
+            Modifier.fillMaxWidth().clickable(enabled = !installing) { escalate = !escalate },
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Checkbox(checked = escalate, onCheckedChange = { escalate = it })
+            Checkbox(checked = escalate, onCheckedChange = { escalate = it }, enabled = !installing)
             Text("Эскалация SSH-бана (включая медленный ssh-time-based-bf)", style = MaterialTheme.typography.bodyMedium)
         }
         Row(
-            Modifier.fillMaxWidth().clickable { longBf = !longBf },
+            Modifier.fillMaxWidth().clickable(enabled = !installing) { longBf = !longBf },
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Checkbox(checked = longBf, onCheckedChange = { longBf = it })
+            Checkbox(checked = longBf, onCheckedChange = { longBf = it }, enabled = !installing)
             Text("Сверхдолгий SSH-брутфорс (6 ошибок / 24–30ч, сброс при входе)", style = MaterialTheme.typography.bodyMedium)
         }
         Row(
-            Modifier.fillMaxWidth().clickable { ipv6Range = !ipv6Range },
+            Modifier.fillMaxWidth().clickable(enabled = !installing) { ipv6Range = !ipv6Range },
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Checkbox(checked = ipv6Range, onCheckedChange = { ipv6Range = it })
+            Checkbox(checked = ipv6Range, onCheckedChange = { ipv6Range = it }, enabled = !installing)
             Text("Банить IPv6-подсеть /64 целиком (ipv6_to_range)", style = MaterialTheme.typography.bodyMedium)
         }
         Row(
-            Modifier.fillMaxWidth().clickable { syncPortBind = !syncPortBind },
+            Modifier.fillMaxWidth().clickable(enabled = !installing) { syncPortBind = !syncPortBind },
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Checkbox(checked = syncPortBind, onCheckedChange = { syncPortBind = it })
+            Checkbox(checked = syncPortBind, onCheckedChange = { syncPortBind = it }, enabled = !installing)
             Text("Согласовать с PortBind / PortBind6 (forward + whitelist целей)", style = MaterialTheme.typography.bodyMedium)
         }
         Spacer(Modifier.height(8.dp))
         Button(
             onClick = { onInstall(banHours, escalate, syncPortBind, longBf, ipv6Range) },
-            enabled = !busy && status.packageManager != null,
+            enabled = !installing && status.packageManager != null,
             modifier = Modifier.fillMaxWidth(),
-        ) { Text("Установить CrowdSec + Bouncer") }
+        ) { Text(if (installing) "Установка уже выполняется…" else "Установить CrowdSec + Bouncer") }
         if (status.packageManager == null) {
             Spacer(Modifier.height(4.dp))
             Text(

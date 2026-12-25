@@ -17,8 +17,10 @@ import com.srvmanager.app.data.AuthType
 import com.srvmanager.app.data.Elevation
 import com.srvmanager.app.data.Server
 import com.srvmanager.app.data.SshKey
+import com.srvmanager.app.tasks.TaskOutputSink
 import com.srvmanager.app.terminal.TerminalSessionManager
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -120,21 +122,86 @@ private class TofuHostKeyRepository(private val expected: String?) : HostKeyRepo
     override fun getHostKey(host: String?, type: String?): Array<HostKey> = emptyArray()
 }
 
+/**
+ * Дублирует байты в буфер результата и построчно отправляет готовые UTF-8 строки в колбэк [onLine],
+ * чтобы фоновые задачи видели живой вывод команды в реальном времени.
+ */
+private class LineForwardingOutputStream(
+    private val raw: ByteArrayOutputStream?,
+    private val onLine: (String) -> Unit,
+) : OutputStream() {
+    private val lineBuf = ByteArrayOutputStream(256)
+
+    @Synchronized
+    override fun write(b: Int) {
+        raw?.write(b)
+        if (b == '\n'.code || b == '\r'.code) {
+            flushLine()
+        } else {
+            lineBuf.write(b)
+            if (lineBuf.size() >= 2048) flushLine()
+        }
+    }
+
+    @Synchronized
+    override fun write(b: ByteArray, off: Int, len: Int) {
+        if (len <= 0) return
+        raw?.write(b, off, len)
+        var start = off
+        val end = off + len
+        var i = off
+        while (i < end) {
+            val v = b[i].toInt()
+            if (v == '\n'.code || v == '\r'.code) {
+                if (i > start) lineBuf.write(b, start, i - start)
+                flushLine()
+                start = i + 1
+            }
+            i++
+        }
+        if (start < end) {
+            lineBuf.write(b, start, end - start)
+            if (lineBuf.size() >= 2048) flushLine()
+        }
+    }
+
+    @Synchronized
+    override fun flush() {
+        raw?.flush()
+    }
+
+    @Synchronized
+    override fun close() {
+        flushLine()
+        raw?.close()
+    }
+
+    private fun flushLine() {
+        if (lineBuf.size() == 0) return
+        val text = String(lineBuf.toByteArray(), Charsets.UTF_8)
+        lineBuf.reset()
+        onLine(text)
+    }
+}
+
 class SshConnection internal constructor(@Volatile var server: Server, internal val session: Session) {
     val isConnected: Boolean get() = session.isConnected
 
     val serverVersion: String? get() = session.serverVersion
 
-    /** Выполняет команду через exec-канал и собирает stdout/stderr/код выхода. */
+    /** Выполняет команду через exec-канал и собирает stdout/stderr/код выхода (стримит строки в [TaskOutputSink]). */
     suspend fun exec(command: String, stdin: ByteArray? = null, timeoutMs: Long = 120_000): ExecResult =
         withContext(Dispatchers.IO) {
+            val sink = currentCoroutineContext()[TaskOutputSink]
             val channel = session.openChannel("exec") as ChannelExec
             val out = ByteArrayOutputStream()
             val err = ByteArrayOutputStream()
+            val outTarget: OutputStream = if (sink != null) LineForwardingOutputStream(out, sink.append) else out
+            val errTarget: OutputStream = if (sink != null) LineForwardingOutputStream(err, sink.append) else err
             try {
                 channel.setCommand(command)
-                channel.setOutputStream(out, true)
-                channel.setErrStream(err, true)
+                channel.setOutputStream(outTarget, true)
+                channel.setErrStream(errTarget, true)
                 channel.connect(15_000)
                 try {
                     // Закрытие потока отправляет EOF, команды не будут ждать ввода.
@@ -154,6 +221,8 @@ class SshConnection internal constructor(@Volatile var server: Server, internal 
                     }
                     delay(40)
                 }
+                runCatching { outTarget.close() }
+                runCatching { errTarget.close() }
                 ExecResult(
                     exitCode = channel.exitStatus,
                     stdout = String(out.toByteArray(), Charsets.UTF_8),
@@ -255,6 +324,7 @@ class SshConnection internal constructor(@Volatile var server: Server, internal 
         isPrompt: (String) -> Boolean,
         timeoutMs: Long,
     ): ExecResult = withContext(Dispatchers.IO) {
+        val sink = currentCoroutineContext()[TaskOutputSink]
         val channel = session.openChannel("exec") as ChannelExec
         try {
             channel.setCommand(command)
@@ -264,17 +334,19 @@ class SshConnection internal constructor(@Volatile var server: Server, internal 
             channel.connect(15_000)
             val output = channel.outputStream
             val collected = ByteArrayOutputStream()
+            val liveStream = sink?.let { LineForwardingOutputStream(null, it.append) }
             val chunk = ByteArray(8192)
+            var sent = false
             fun drain() {
                 while (input.available() > 0) {
                     val n = input.read(chunk)
                     if (n <= 0) break
                     collected.write(chunk, 0, n)
+                    if (sent) liveStream?.write(chunk, 0, n)
                 }
             }
 
             val promptDeadline = SystemClock.elapsedRealtime() + 15_000
-            var sent = false
             while (!sent && !channel.isClosed && SystemClock.elapsedRealtime() < promptDeadline) {
                 drain()
                 if (isPrompt(String(collected.toByteArray(), Charsets.UTF_8))) {
@@ -299,6 +371,7 @@ class SshConnection internal constructor(@Volatile var server: Server, internal 
                 delay(40)
             }
             drain()
+            runCatching { liveStream?.close() }
             val text = String(collected.toByteArray(), Charsets.UTF_8)
                 .replace("\r\n", "\n")
                 .replace('\r', '\n')

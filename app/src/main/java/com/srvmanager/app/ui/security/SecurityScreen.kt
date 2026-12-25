@@ -55,7 +55,7 @@ import com.srvmanager.app.ui.common.LabeledValue
 import com.srvmanager.app.ui.common.OutputBlock
 import com.srvmanager.app.ui.common.SectionCard
 import com.srvmanager.app.ui.common.StatusDot
-import com.srvmanager.app.ui.common.StepsCard
+import com.srvmanager.app.ui.tasks.ScopeTaskCard
 import com.srvmanager.app.ui.theme.StatusColors
 
 @Composable
@@ -84,10 +84,14 @@ fun SecurityScreen(serverId: String, onBack: () -> Unit, onOpenCrowdSec: () -> U
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            if (state.loading || busy) {
+            if (state.loading) {
                 LinearProgressIndicator(Modifier.fillMaxWidth())
-                state.busy?.let { Text("Выполняется: $it", style = MaterialTheme.typography.bodySmall) }
             }
+            ScopeTaskCard(
+                task = state.task,
+                onDismiss = { vm.dismissTask() },
+                onCancel = { vm.cancelTask() },
+            )
             state.error?.let { ErrorCard(it, onRetry = { vm.refresh() }) }
             state.status?.let { status ->
                 CrowdSecSummaryCard(status.crowdSec, busy, onOpen = onOpenCrowdSec)
@@ -104,7 +108,6 @@ fun SecurityScreen(serverId: String, onBack: () -> Unit, onOpenCrowdSec: () -> U
                 PingCard(status, busy, onSet = { disabled, ipv6 -> vm.setPing(disabled, ipv6) })
                 SshPortCard(status, busy, onChange = { port, closeOld -> confirmPort = port to closeOld })
             }
-            if (state.steps.isNotEmpty()) StepsCard(state.steps)
         }
     }
 

@@ -60,8 +60,8 @@ import com.srvmanager.app.ui.common.LabeledValue
 import com.srvmanager.app.ui.common.OutputBlock
 import com.srvmanager.app.ui.common.SectionCard
 import com.srvmanager.app.ui.common.StatusDot
-import com.srvmanager.app.ui.common.StepsCard
 import com.srvmanager.app.ui.common.TextInputDialog
+import com.srvmanager.app.ui.tasks.ScopeTaskCard
 import com.srvmanager.app.ui.theme.StatusColors
 
 private data class Confirm(val title: String, val text: String, val destructive: Boolean, val action: () -> Unit)
@@ -105,15 +105,16 @@ fun DockerScreen(serverId: String, onBack: () -> Unit, onOpenShell: (String) -> 
             contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 32.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            if (state.probing || state.loading || busy) {
+            if (state.probing || state.loading) {
                 item { LinearProgressIndicator(Modifier.fillMaxWidth()) }
             }
-            state.lastStep?.let { step ->
+            state.task?.let { task ->
                 item {
-                    Column {
-                        StepsCard(listOf(step), title = "Последнее действие")
-                        if (step.ok != null) TextButton(onClick = { vm.dismissStep() }) { Text("Скрыть") }
-                    }
+                    ScopeTaskCard(
+                        task = task,
+                        onDismiss = { vm.dismissTask() },
+                        onCancel = { vm.cancelTask() },
+                    )
                 }
             }
             state.probeError?.let { e -> item { ErrorCard(e, onRetry = { vm.probe() }) } }

@@ -6,8 +6,6 @@ import com.srvmanager.app.ssh.ExecResult
 import com.srvmanager.app.ssh.Scripts
 import com.srvmanager.app.ssh.Sh
 import com.srvmanager.app.ssh.SshManager
-import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.withContext
 
 /** Результат assets/scripts/ipv6_check.sh. */
 data class Ipv6Status(
@@ -49,9 +47,7 @@ data class Port6Rule(
 class PortBind6Client(private val serverId: String) {
 
     private suspend fun root(script: String, timeoutMs: Long = 120_000): ExecResult =
-        withContext(NonCancellable) {
-            SshManager.withConnection(serverId) { it.runScript(script, asRoot = true, timeoutMs = timeoutMs) }
-        }
+        SshManager.withConnection(serverId) { it.runScript(script, asRoot = true, timeoutMs = timeoutMs) }
 
     private suspend fun cli(vararg args: String): ExecResult = root("$BINARY ${Sh.join(args.toList())}")
 

@@ -66,8 +66,12 @@ data class SshPortAdded(val oldPorts: List<Int>, val backup: String, val result:
 
 class SecurityClient(private val serverId: String) {
 
-    /** Изменения конфигурации не прерываются при уходе с экрана. */
+    /** Обычная root-команда (отменяется только при явной отмене фоновой задачи). */
     private suspend fun root(script: String, timeoutMs: Long = 120_000): ExecResult =
+        SshManager.withConnection(serverId) { it.runScript(script, asRoot = true, timeoutMs = timeoutMs) }
+
+    /** Критические операции смены SSH-порта не прерываются посередине. */
+    private suspend fun rootAtomic(script: String, timeoutMs: Long = 180_000): ExecResult =
         withContext(NonCancellable) {
             SshManager.withConnection(serverId) { it.runScript(script, asRoot = true, timeoutMs = timeoutMs) }
         }
@@ -123,7 +127,7 @@ class SecurityClient(private val serverId: String) {
     )
 
     suspend fun addSshPort(newPort: Int): SshPortAdded {
-        val r = root(Scripts.build("ssh_port.sh", mapOf("ACTION" to "add", "NEW" to newPort.toString())), 180_000)
+        val r = rootAtomic(Scripts.build("ssh_port.sh", mapOf("ACTION" to "add", "NEW" to newPort.toString())), 180_000)
         val lines = r.stdout.lines().map { it.trim() }
         val backup = lines.firstOrNull { it.startsWith("BACKUP=") }?.removePrefix("BACKUP=").orEmpty()
         val old = lines.firstOrNull { it.startsWith("OLD=") }?.removePrefix("OLD=").orEmpty()
@@ -131,7 +135,7 @@ class SecurityClient(private val serverId: String) {
         return SshPortAdded(old, backup, r)
     }
 
-    suspend fun finalizeSshPort(newPort: Int, oldPorts: List<Int>, closeOld: Boolean): ExecResult = root(
+    suspend fun finalizeSshPort(newPort: Int, oldPorts: List<Int>, closeOld: Boolean): ExecResult = rootAtomic(
         Scripts.build(
             "ssh_port.sh",
             mapOf(
@@ -146,7 +150,7 @@ class SecurityClient(private val serverId: String) {
 
     suspend fun revertSshPort(newPort: Int, backup: String): ExecResult {
         require(backup.matches(Regex("^/etc/ssh/sshd_config\\.srvmanager\\.[0-9]{14}$"))) { "Некорректный путь резервной копии" }
-        return root(
+        return rootAtomic(
             Scripts.build("ssh_port.sh", mapOf("ACTION" to "revert", "NEW" to newPort.toString(), "BACKUP" to backup)),
             180_000,
         )

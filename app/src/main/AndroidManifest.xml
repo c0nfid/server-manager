@@ -39,6 +39,15 @@
                 android:value="Keep interactive SSH terminal sessions alive while the app is in the background" />
         </service>
 
+        <service
+            android:name=".tasks.TaskForegroundService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Keep long-running SSH server operations alive while the app is in the background" />
+        </service>
+
         <provider
             android:name="androidx.core.content.FileProvider"
             android:authorities="${applicationId}.fileprovider"

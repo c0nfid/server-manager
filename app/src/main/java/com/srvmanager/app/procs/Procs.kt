@@ -3,8 +3,6 @@ package com.srvmanager.app.procs
 import com.srvmanager.app.ssh.ExecResult
 import com.srvmanager.app.ssh.Scripts
 import com.srvmanager.app.ssh.SshManager
-import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.withContext
 import java.io.IOException
 
 data class ProcessInfo(
@@ -84,7 +82,7 @@ class ProcClient(private val serverId: String) {
             "proc_signal.sh",
             mapOf("PID" to process.pid.toString(), "SIG" to signal, "EXPECT" to process.args),
         )
-        return withContext(NonCancellable) { run(script, asRoot, 30_000) }
+        return run(script, asRoot, 30_000)
     }
 
     /** null — на сервере нет systemd. */
@@ -99,7 +97,7 @@ class ProcClient(private val serverId: String) {
         require(ProcValidation.isUnit(unit)) { "Недопустимое имя службы" }
         require(action in listOf("start", "stop", "restart", "reload", "enable", "disable", "enable-now", "disable-now"))
         val script = Scripts.build("svc_action.sh", mapOf("UNIT" to unit, "ACTION" to action))
-        return withContext(NonCancellable) { run(script, asRoot = true, timeoutMs = 120_000) }
+        return run(script, asRoot = true, timeoutMs = 120_000)
     }
 
     suspend fun serviceDetails(unit: String, lines: Int = 100): ServiceDetails {

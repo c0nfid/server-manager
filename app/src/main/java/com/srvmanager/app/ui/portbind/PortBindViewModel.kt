@@ -10,6 +10,9 @@ import com.srvmanager.app.portbind.portbindExitHint
 import com.srvmanager.app.ssh.ExecResult
 import com.srvmanager.app.ssh.SshManager
 import com.srvmanager.app.ssh.friendlyMessage
+import com.srvmanager.app.tasks.BgTask
+import com.srvmanager.app.tasks.TaskManager
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
@@ -29,6 +32,7 @@ class PortBindViewModel(private val serverId: String) : ViewModel() {
     data class UiState(
         val loading: Boolean = true,
         val busy: String? = null,
+        val task: BgTask? = null,
         val status: PortBindStatus? = null,
         val rules: List<PortRule> = emptyList(),
         val rulesError: String? = null,
@@ -42,8 +46,21 @@ class PortBindViewModel(private val serverId: String) : ViewModel() {
     private val client = PortBindClient(serverId)
     private val _state = MutableStateFlow(UiState())
     val state = _state.asStateFlow()
+    private var seenRunningTaskId: String? = null
 
     init {
+        viewModelScope.launch {
+            TaskManager.tasks.collect {
+                val current = TaskManager.latestFor(serverId, SCOPE)
+                val active = current?.takeIf { it.isRunning }
+                if (active != null) seenRunningTaskId = active.id
+                _state.update { it.copy(task = current, busy = active?.title) }
+                if (current != null && !current.isRunning && current.id == seenRunningTaskId) {
+                    seenRunningTaskId = null
+                    reload()
+                }
+            }
+        }
         reload()
     }
 
@@ -56,6 +73,8 @@ class PortBindViewModel(private val serverId: String) : ViewModel() {
                 _state.update { it.copy(status = status) }
                 if (status.installed) loadRules() else _state.update { it.copy(rules = emptyList(), rulesError = null) }
                 _state.update { it.copy(loading = false) }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 _state.update { it.copy(loading = false, error = e) }
             }
@@ -66,10 +85,14 @@ class PortBindViewModel(private val serverId: String) : ViewModel() {
         try {
             val rules = client.list()
             _state.update { it.copy(rules = rules, rulesError = null) }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             _state.update { it.copy(rulesError = e.friendlyMessage()) }
         }
     }
+
+    fun dismissTask() = TaskManager.dismissInScope(serverId, SCOPE)
 
     private fun addLog(title: String, result: ExecResult?, command: String, error: Throwable? = null) {
         val entry = if (result != null) {
@@ -81,38 +104,25 @@ class PortBindViewModel(private val serverId: String) : ViewModel() {
     }
 
     /**
-     * Выполняет изменяющую операцию: одна за раз, с записью в журнал
-     * и последующим обновлением статуса/правил.
+     * Выполняет изменяющую операцию в фоне через [TaskManager]: не теряется при выходе с экрана,
+     * стримит вывод в реальном времени и защищает от повторного запуска.
      */
     private fun operation(
         title: String,
         command: String,
-        reloadStatus: Boolean = false,
         block: suspend () -> ExecResult,
     ) {
-        if (_state.value.busy != null) return
-        _state.update { it.copy(busy = title) }
-        viewModelScope.launch {
-            try {
-                val result = block()
-                addLog(title, result, command)
-            } catch (e: Exception) {
-                addLog(title, null, command, e)
-            }
-            try {
-                if (reloadStatus) {
-                    val status = client.status()
-                    _state.update { it.copy(status = status) }
-                }
-                if (_state.value.status?.installed == true) loadRules()
-            } catch (e: Exception) {
-                // Ошибка обновления уже видна в журнале.
-            }
-            _state.update { it.copy(busy = null) }
-        }
+        TaskManager.launchExec(
+            serverId = serverId,
+            scope = SCOPE,
+            title = title,
+            route = "server/$serverId/portbind",
+            cancellable = false,
+            onComplete = { result, err -> addLog(title, result, command, err) },
+        ) { block() }
     }
 
-    fun install() = operation("Установка portbind ${PortBindClient.bundledVersion}", "install", reloadStatus = true) {
+    fun install() = operation("Установка portbind ${PortBindClient.bundledVersion}", "install") {
         client.install()
     }
 
@@ -121,20 +131,18 @@ class PortBindViewModel(private val serverId: String) : ViewModel() {
         ExecResult(0, SshManager.withConnection(serverId) { it.checkRoot() }, "")
     }
 
-    fun installDependencies() = operation("Установка зависимостей", "deps", reloadStatus = true) {
+    fun installDependencies() = operation("Установка зависимостей", "deps") {
         client.installDependencies()
     }
 
     fun setService(enabled: Boolean) = operation(
         if (enabled) "Включение автозапуска (systemd)" else "Отключение автозапуска",
         "service",
-        reloadStatus = true,
     ) { client.setService(enabled) }
 
     fun setCron(minutes: Int) = operation(
         if (minutes == 0) "Удаление расписания refresh" else "Расписание refresh каждые $minutes мин",
         "cron",
-        reloadStatus = true,
     ) { client.setCron(minutes) }
 
     fun add(inPort: Int, target: String, outPort: Int, protocol: String, bind: String) =
@@ -226,5 +234,9 @@ class PortBindViewModel(private val serverId: String) : ViewModel() {
 
     fun pruneBackups(keep: Int) = operation("Удаление старых копий (оставить $keep)", "prune") {
         client.pruneBackups(keep).also { refreshBackupsList() }
+    }
+
+    companion object {
+        const val SCOPE = "portbind"
     }
 }

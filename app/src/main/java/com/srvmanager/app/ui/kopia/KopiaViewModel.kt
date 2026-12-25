@@ -2,7 +2,6 @@ package com.srvmanager.app.ui.kopia
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
-import com.srvmanager.app.Graph
 import com.srvmanager.app.kopia.KopiaClient
 import com.srvmanager.app.kopia.KopiaDirEntry
 import com.srvmanager.app.kopia.KopiaMaintenanceInfo
@@ -13,7 +12,8 @@ import com.srvmanager.app.kopia.KopiaRepoParams
 import com.srvmanager.app.kopia.KopiaSnapshot
 import com.srvmanager.app.ssh.ExecResult
 import com.srvmanager.app.ssh.friendlyMessage
-import com.srvmanager.app.ui.common.Step
+import com.srvmanager.app.tasks.BgTask
+import com.srvmanager.app.tasks.TaskManager
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -57,7 +57,7 @@ class KopiaViewModel(private val serverId: String) : ViewModel() {
         val policies: List<KopiaPolicyItem> = emptyList(),
         val maintenance: KopiaMaintenanceInfo? = null,
         val busy: String? = null,
-        val lastStep: Step? = null,
+        val task: BgTask? = null,
         val detail: Detail? = null,
         val browser: BrowserState? = null,
     )
@@ -67,8 +67,24 @@ class KopiaViewModel(private val serverId: String) : ViewModel() {
     val state = _state.asStateFlow()
     private var loadJob: Job? = null
     private var browserJob: Job? = null
+    private var seenRunningTaskId: String? = null
+    private var pendingReprobe: Boolean = false
 
     init {
+        viewModelScope.launch {
+            TaskManager.tasks.collect {
+                val current = TaskManager.latestFor(serverId, SCOPE)
+                val active = current?.takeIf { it.isRunning }
+                if (active != null) seenRunningTaskId = active.id
+                _state.update { it.copy(task = current, busy = active?.title) }
+                if (current != null && !current.isRunning && current.id == seenRunningTaskId) {
+                    seenRunningTaskId = null
+                    val reprobe = pendingReprobe || _state.value.probe?.let { !it.installed || !it.repoConnected } == true
+                    pendingReprobe = false
+                    if (reprobe) probe() else refresh()
+                }
+            }
+        }
         probe()
     }
 
@@ -155,21 +171,21 @@ class KopiaViewModel(private val serverId: String) : ViewModel() {
     }
 
     private fun operation(title: String, reprobe: Boolean = false, block: suspend () -> ExecResult) {
-        if (_state.value.busy != null) return
-        _state.update { it.copy(busy = title, lastStep = Step(title, null)) }
-        Graph.appScope.launch {
-            val step = try {
-                val r = block()
-                Step(title, r.ok, r.combined.trim().takeLast(4000))
-            } catch (e: Exception) {
-                Step(title, false, e.friendlyMessage())
-            }
-            _state.update { it.copy(busy = null, lastStep = step) }
-            if (reprobe) probe() else refresh()
-        }
+        if (reprobe) pendingReprobe = true
+        TaskManager.launchExec(
+            serverId = serverId,
+            scope = SCOPE,
+            title = title,
+            route = "server/$serverId/kopia",
+            cancellable = true,
+        ) { block() }
     }
 
-    fun dismissStep() = _state.update { it.copy(lastStep = null) }
+    fun dismissTask() = TaskManager.dismissInScope(serverId, SCOPE)
+
+    fun cancelTask() {
+        _state.value.task?.let { TaskManager.cancel(it.id) }
+    }
 
     fun installKopia() = operation("Установка Kopia", reprobe = true) { client.install() }
 
@@ -288,5 +304,9 @@ class KopiaViewModel(private val serverId: String) : ViewModel() {
                 }
             }
         }
+    }
+
+    companion object {
+        const val SCOPE = "kopia"
     }
 }

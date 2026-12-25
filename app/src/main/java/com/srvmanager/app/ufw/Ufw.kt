@@ -6,8 +6,6 @@ import com.srvmanager.app.ssh.ExecResult
 import com.srvmanager.app.ssh.Scripts
 import com.srvmanager.app.ssh.Sh
 import com.srvmanager.app.ssh.SshManager
-import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.withContext
 import java.io.IOException
 
 /** Правило из `ufw show added`; [index] — номер строки (с 1) для удаления. */
@@ -119,9 +117,7 @@ object UfwValidation {
 class UfwClient(private val serverId: String) {
 
     private suspend fun root(script: String, timeoutMs: Long = 120_000): ExecResult =
-        withContext(NonCancellable) {
-            SshManager.withConnection(serverId) { it.runScript(script, asRoot = true, timeoutMs = timeoutMs) }
-        }
+        SshManager.withConnection(serverId) { it.runScript(script, asRoot = true, timeoutMs = timeoutMs) }
 
     private suspend fun action(name: String, vars: Map<String, String> = emptyMap(), timeoutMs: Long = 120_000) =
         root(Scripts.build("ufw_action.sh", mapOf("ACTION" to name) + vars), timeoutMs)

@@ -4,8 +4,6 @@ import com.srvmanager.app.data.AppJson
 import com.srvmanager.app.ssh.ExecResult
 import com.srvmanager.app.ssh.Scripts
 import com.srvmanager.app.ssh.SshManager
-import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -200,11 +198,10 @@ class KopiaClient(private val serverId: String) {
         return parseProbe(r.stdout)
     }
 
-    suspend fun install(): ExecResult = withContext(NonCancellable) {
+    suspend fun install(): ExecResult =
         run(Scripts.build("kopia_install.sh"), asRoot = true, timeoutMs = 300_000)
-    }
 
-    suspend fun connectOrCreateRepo(params: KopiaRepoParams): ExecResult = withContext(NonCancellable) {
+    suspend fun connectOrCreateRepo(params: KopiaRepoParams): ExecResult {
         val vars = buildMap {
             put("ACTION", if (params.create) "create" else "connect")
             put("STORAGE", params.type.cli)
@@ -228,12 +225,11 @@ class KopiaClient(private val serverId: String) {
             put("OVERRIDE_USER", params.overrideUser.trim())
             put("OVERRIDE_HOST", params.overrideHost.trim())
         }
-        run(Scripts.build("kopia_repo.sh", vars), asRoot = useRoot, timeoutMs = 180_000)
+        return run(Scripts.build("kopia_repo.sh", vars), asRoot = useRoot, timeoutMs = 180_000)
     }
 
-    suspend fun disconnectRepo(): ExecResult = withContext(NonCancellable) {
+    suspend fun disconnectRepo(): ExecResult =
         run(Scripts.build("kopia_repo.sh", mapOf("ACTION" to "disconnect")), asRoot = useRoot, timeoutMs = 60_000)
-    }
 
     suspend fun snapshots(): List<KopiaSnapshot> {
         val out = requireOk(run(Scripts.build("kopia_snapshots.sh", mapOf("ACTION" to "list")), timeoutMs = 90_000)).trim()
@@ -241,24 +237,23 @@ class KopiaClient(private val serverId: String) {
         return parseSnapshots(out)
     }
 
-    suspend fun createSnapshot(target: String?, allSources: Boolean, description: String): ExecResult =
-        withContext(NonCancellable) {
-            if (!allSources) require(KopiaValidation.isValidPath(target.orEmpty())) { "Укажите корректный путь" }
-            val vars = buildMap {
-                put("ACTION", "create")
-                put("ALL_SOURCES", if (allSources) "1" else "0")
-                put("TARGET", target.orEmpty().trim())
-                put("DESCRIPTION", description.trim())
-            }
-            run(Scripts.build("kopia_snapshots.sh", vars), asRoot = useRoot, timeoutMs = 1_800_000)
+    suspend fun createSnapshot(target: String?, allSources: Boolean, description: String): ExecResult {
+        if (!allSources) require(KopiaValidation.isValidPath(target.orEmpty())) { "Укажите корректный путь" }
+        val vars = buildMap {
+            put("ACTION", "create")
+            put("ALL_SOURCES", if (allSources) "1" else "0")
+            put("TARGET", target.orEmpty().trim())
+            put("DESCRIPTION", description.trim())
         }
-
-    suspend fun deleteSnapshot(id: String): ExecResult = withContext(NonCancellable) {
-        require(KopiaValidation.isObjectId(id)) { "Неверный ID снапшота" }
-        run(Scripts.build("kopia_snapshots.sh", mapOf("ACTION" to "delete", "SNAP_ID" to id)), asRoot = useRoot, timeoutMs = 120_000)
+        return run(Scripts.build("kopia_snapshots.sh", vars), asRoot = useRoot, timeoutMs = 1_800_000)
     }
 
-    suspend fun restore(objId: String, dest: String, overwrite: Boolean): ExecResult = withContext(NonCancellable) {
+    suspend fun deleteSnapshot(id: String): ExecResult {
+        require(KopiaValidation.isObjectId(id)) { "Неверный ID снапшота" }
+        return run(Scripts.build("kopia_snapshots.sh", mapOf("ACTION" to "delete", "SNAP_ID" to id)), asRoot = useRoot, timeoutMs = 120_000)
+    }
+
+    suspend fun restore(objId: String, dest: String, overwrite: Boolean): ExecResult {
         require(KopiaValidation.isObjectId(objId)) { "Неверный ID объекта" }
         require(KopiaValidation.isValidPath(dest)) { "Укажите корректный путь восстановления" }
         val vars = mapOf(
@@ -267,16 +262,16 @@ class KopiaClient(private val serverId: String) {
             "DEST" to dest.trim(),
             "OVERWRITE" to if (overwrite) "1" else "0",
         )
-        run(Scripts.build("kopia_snapshots.sh", vars), asRoot = useRoot, timeoutMs = 1_800_000)
+        return run(Scripts.build("kopia_snapshots.sh", vars), asRoot = useRoot, timeoutMs = 1_800_000)
     }
 
-    suspend fun verify(target: String?, percent: Int?): ExecResult = withContext(NonCancellable) {
+    suspend fun verify(target: String?, percent: Int?): ExecResult {
         val vars = buildMap {
             put("ACTION", "verify")
             put("TARGET", target.orEmpty().trim())
             if (percent != null) put("VERIFY_PERCENT", percent.coerceIn(0, 100).toString())
         }
-        run(Scripts.build("kopia_snapshots.sh", vars), asRoot = useRoot, timeoutMs = 1_800_000)
+        return run(Scripts.build("kopia_snapshots.sh", vars), asRoot = useRoot, timeoutMs = 1_800_000)
     }
 
     suspend fun listDir(objId: String): List<KopiaDirEntry> {
@@ -291,7 +286,7 @@ class KopiaClient(private val serverId: String) {
         return parsePolicies(out)
     }
 
-    suspend fun setPolicy(target: String, spec: KopiaPolicySpec): ExecResult = withContext(NonCancellable) {
+    suspend fun setPolicy(target: String, spec: KopiaPolicySpec): ExecResult {
         require(KopiaValidation.isValidPath(target)) { "Укажите цель политики" }
         val vars = buildMap {
             put("ACTION", "set")
@@ -308,12 +303,12 @@ class KopiaClient(private val serverId: String) {
             put("SNAP_INTERVAL", spec.snapshotInterval.trim().ifEmpty { "inherit" })
             put("SNAP_TIME", spec.snapshotTime.trim().ifEmpty { "inherit" })
         }
-        run(Scripts.build("kopia_policy.sh", vars), asRoot = useRoot, timeoutMs = 60_000)
+        return run(Scripts.build("kopia_policy.sh", vars), asRoot = useRoot, timeoutMs = 60_000)
     }
 
-    suspend fun removePolicy(target: String): ExecResult = withContext(NonCancellable) {
+    suspend fun removePolicy(target: String): ExecResult {
         require(KopiaValidation.isValidPath(target)) { "Укажите цель политики" }
-        run(Scripts.build("kopia_policy.sh", mapOf("ACTION" to "remove", "TARGET" to target.trim())), asRoot = useRoot, timeoutMs = 60_000)
+        return run(Scripts.build("kopia_policy.sh", mapOf("ACTION" to "remove", "TARGET" to target.trim())), asRoot = useRoot, timeoutMs = 60_000)
     }
 
     suspend fun maintenanceInfo(): KopiaMaintenanceInfo {
@@ -321,32 +316,31 @@ class KopiaClient(private val serverId: String) {
         return parseMaintenance(r.stdout)
     }
 
-    suspend fun runMaintenance(full: Boolean): ExecResult = withContext(NonCancellable) {
+    suspend fun runMaintenance(full: Boolean): ExecResult {
         val vars = mapOf("ACTION" to "run", "FULL" to if (full) "1" else "0")
-        run(Scripts.build("kopia_maint.sh", vars), asRoot = useRoot, timeoutMs = 1_800_000)
+        return run(Scripts.build("kopia_maint.sh", vars), asRoot = useRoot, timeoutMs = 1_800_000)
     }
 
-    suspend fun setCron(schedule: String, hour: Int, runUser: String, target: String): ExecResult =
-        withContext(NonCancellable) {
-            if (schedule != "off") require(KopiaValidation.isUser(runUser)) { "Недопустимое имя пользователя" }
-            val vars = mapOf(
-                "ACTION" to "set",
-                "SCHEDULE" to schedule,
-                "HOUR" to hour.coerceIn(0, 23).toString(),
-                "RUN_USER" to runUser.trim(),
-                "TARGET" to target.trim(),
-            )
-            run(Scripts.build("kopia_cron.sh", vars), asRoot = true, timeoutMs = 60_000)
-        }
+    suspend fun setCron(schedule: String, hour: Int, runUser: String, target: String): ExecResult {
+        if (schedule != "off") require(KopiaValidation.isUser(runUser)) { "Недопустимое имя пользователя" }
+        val vars = mapOf(
+            "ACTION" to "set",
+            "SCHEDULE" to schedule,
+            "HOUR" to hour.coerceIn(0, 23).toString(),
+            "RUN_USER" to runUser.trim(),
+            "TARGET" to target.trim(),
+        )
+        return run(Scripts.build("kopia_cron.sh", vars), asRoot = true, timeoutMs = 60_000)
+    }
 
     suspend fun cronLog(): String {
         val r = run(Scripts.build("kopia_cron.sh", mapOf("ACTION" to "log")), asRoot = true, timeoutMs = 30_000)
         return r.combined
     }
 
-    suspend fun serviceAction(unit: String, action: String): ExecResult = withContext(NonCancellable) {
+    suspend fun serviceAction(unit: String, action: String): ExecResult {
         require(KopiaValidation.isUnit(unit)) { "Ожидается имя службы вида kopia.service" }
-        run(Scripts.build("svc_action.sh", mapOf("UNIT" to unit, "ACTION" to action)), asRoot = true, timeoutMs = 60_000)
+        return run(Scripts.build("svc_action.sh", mapOf("UNIT" to unit, "ACTION" to action)), asRoot = true, timeoutMs = 60_000)
     }
 
     suspend fun serviceStatus(unit: String, lines: Int = 120): String {

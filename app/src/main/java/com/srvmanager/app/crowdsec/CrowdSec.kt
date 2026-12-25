@@ -1,11 +1,10 @@
 package com.srvmanager.app.crowdsec
 
+import android.util.Base64
 import com.srvmanager.app.portbind.PortBindValidation
 import com.srvmanager.app.ssh.ExecResult
 import com.srvmanager.app.ssh.Scripts
 import com.srvmanager.app.ssh.SshManager
-import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.withContext
 import java.io.IOException
 
 data class CrowdSecBouncer(
@@ -171,8 +170,138 @@ data class CrowdSecPortBindCompat(
             (pb6Rules == 0 || (bouncerNftOk && hookInput))
 }
 
+data class DockerContainerRef(
+    val name: String,
+    val image: String,
+    val ports: String = "",
+) {
+    val looksLikeWebProxy: Boolean
+        get() {
+            val s = "$name $image".lowercase()
+            return "nginx" in s || "proxy" in s || "caddy" in s || "traefik" in s || "openresty" in s || "haproxy" in s
+        }
+}
+
+data class NginxDockerStatus(
+    val dockerInstalled: Boolean = false,
+    val bouncerDockerOk: Boolean = false,
+    val dockerWhitelist: Boolean = false,
+    val nginxCollection: Boolean = false,
+    /** docker / file / none */
+    val acquisMode: String = "none",
+    val acquisTarget: String = "",
+    val presetSensitive: Boolean = false,
+    val presetScanner: Boolean = false,
+    val presetFlood: Boolean = false,
+    val presetAuthBf: Boolean = false,
+    val presetBadMethods: Boolean = false,
+) {
+    val acquisConfigured: Boolean get() = acquisMode == "docker" || acquisMode == "file"
+    val dockerReady: Boolean get() = bouncerDockerOk && dockerWhitelist
+}
+
+data class CustomFilterEntry(
+    /** scenario / parser_parse / parser_enrich / postoverflow / acquis / bouncer */
+    val kind: String,
+    val name: String,
+    val path: String,
+    val sizeBytes: Long = 0,
+) {
+    val deletable: Boolean get() = kind != "bouncer"
+    val kindLabel: String
+        get() = when (kind) {
+            "scenario" -> "Сценарий"
+            "parser_parse" -> "Парсер"
+            "parser_enrich" -> "Enrich / Whitelist"
+            "postoverflow" -> "Postoverflow"
+            "acquis" -> "Сбор логов"
+            "bouncer" -> "Конфиг баунсера"
+            else -> kind
+        }
+}
+
+object CrowdSecFilterTemplates {
+    data class Template(val title: String, val kind: String, val defaultFile: String, val yaml: String)
+
+    val ALL = listOf(
+        Template(
+            title = "Nginx: бан по пути и статусу",
+            kind = "scenario",
+            defaultFile = "local-nginx-custom-path.yaml",
+            yaml = """
+type: leaky
+name: local/nginx-custom-path
+description: "Custom Nginx Docker path/status filter"
+filter: "evt.Meta.service == 'http' && evt.Meta.log_type == 'http_access-log' && evt.Meta.http_status in ['403', '404'] && Lower(evt.Meta.http_path) matches '(/secret|/private|/debug)'"
+groupby: evt.Meta.source_ip
+capacity: 3
+leakspeed: "1m"
+blackhole: 5m
+reprocess: true
+labels:
+  service: http
+  confidence: 2
+  spoofable: 0
+  label: "Custom Nginx Path Filter"
+  behavior: "http:scan"
+  remediation: true
+            """.trimIndent(),
+        ),
+        Template(
+            title = "Nginx: брутфорс своей ручки API/Auth",
+            kind = "scenario",
+            defaultFile = "local-nginx-custom-auth.yaml",
+            yaml = """
+type: leaky
+name: local/nginx-custom-auth
+description: "Custom rate/bruteforce filter for auth/backend endpoint"
+filter: "evt.Meta.service == 'http' && evt.Meta.log_type == 'http_access-log' && evt.Parsed.verb == 'POST' && evt.Meta.http_status in ['401', '403', '429'] && Lower(evt.Meta.http_path) startsWith '/api/auth'"
+groupby: evt.Meta.source_ip
+capacity: 5
+leakspeed: "30s"
+blackhole: 5m
+reprocess: true
+labels:
+  service: http
+  confidence: 3
+  spoofable: 0
+  label: "Custom Auth Endpoint BF"
+  behavior: "http:bruteforce"
+  remediation: true
+            """.trimIndent(),
+        ),
+        Template(
+            title = "Whitelist по URI / IP (enrich)",
+            kind = "parser_enrich",
+            defaultFile = "local-custom-whitelist.yaml",
+            yaml = """
+name: local/custom-whitelist
+description: "Ignore trusted paths or IPs in CrowdSec"
+whitelist:
+  reason: "Trusted endpoint or client"
+  expression:
+    - "evt.Meta.http_path startsWith '/health'"
+            """.trimIndent(),
+        ),
+        Template(
+            title = "Postoverflow whitelist (после срабатывания)",
+            kind = "postoverflow",
+            defaultFile = "local-custom-postoverflow.yaml",
+            yaml = """
+name: local/custom-postoverflow
+description: "Custom postoverflow whitelist"
+whitelist:
+  reason: "Trusted ASN or CIDR"
+  cidr:
+    - "127.0.0.0/8"
+            """.trimIndent(),
+        ),
+    )
+}
+
 data class CrowdSecStatus(
     val installed: Boolean,
+    val installingOnServer: Boolean = false,
     val version: String,
     val engineState: String,
     val bouncerService: String,
@@ -193,6 +322,9 @@ data class CrowdSecStatus(
     val longBfEnabled: Boolean = false,
     val ipv6ToRangeEnabled: Boolean = false,
     val dockerLogsEnabled: Boolean = false,
+    val nginxDocker: NginxDockerStatus = NginxDockerStatus(),
+    val dockerContainers: List<DockerContainerRef> = emptyList(),
+    val customFilters: List<CustomFilterEntry> = emptyList(),
 ) {
     val running: Boolean get() = engineState == "active"
     val bouncerRunning: Boolean get() = bouncerService == "active"
@@ -215,6 +347,7 @@ object CrowdSecValidation {
     private val collectionName = Regex("^[a-zA-Z0-9._-]+/[a-zA-Z0-9._-]+$")
     private val durationRegex = Regex("^[1-9][0-9]{0,3}[mhd]$")
     private val enrollKeyRegex = Regex("^[A-Za-z0-9._-]{8,128}$")
+    private val filterFileRegex = Regex("^[A-Za-z0-9][A-Za-z0-9._-]{1,80}\\.yaml$")
 
     fun isValidTarget(input: String): Boolean {
         val v = input.trim()
@@ -234,14 +367,28 @@ object CrowdSecValidation {
     fun isValidDuration(input: String): Boolean = durationRegex.matches(input.trim())
 
     fun isValidEnrollKey(input: String): Boolean = enrollKeyRegex.matches(input.trim())
+
+    fun isValidNginxTarget(input: String): Boolean {
+        val v = input.trim()
+        return v.length in 1..200 && v.none { it.isWhitespace() || it == '"' || it == '\'' || it == '\n' || it == '\r' }
+    }
+
+    fun isValidFilterFileName(kind: String, name: String): Boolean {
+        val v = name.trim()
+        if (!filterFileRegex.matches(v) || v.contains("..")) return false
+        return when (kind) {
+            "scenario", "parser_parse", "parser_enrich", "postoverflow" -> v.startsWith("local-")
+            "acquis" -> v == "20-nginx-docker.yaml"
+            "bouncer" -> v == "crowdsec-firewall-bouncer.yaml"
+            else -> false
+        }
+    }
 }
 
 class CrowdSecClient(private val serverId: String) {
 
     private suspend fun root(script: String, timeoutMs: Long = 180_000): ExecResult =
-        withContext(NonCancellable) {
-            SshManager.withConnection(serverId) { it.runScript(script, asRoot = true, timeoutMs = timeoutMs) }
-        }
+        SshManager.withConnection(serverId) { it.runScript(script, asRoot = true, timeoutMs = timeoutMs) }
 
     suspend fun status(): CrowdSecStatus {
         val r = root(Scripts.build("crowdsec_status.sh"), 60_000)
@@ -360,6 +507,50 @@ class CrowdSecClient(private val serverId: String) {
     }
 
     suspend fun syncPortBind(): ExecResult = action("sync_portbind")
+
+    private suspend fun filterOp(action: String, vars: Map<String, String> = emptyMap(), timeoutMs: Long = 240_000): ExecResult =
+        root(Scripts.build("crowdsec_filters.sh", mapOf("ACTION" to action) + vars), timeoutMs)
+
+    suspend fun fixDockerBouncer(): ExecResult = filterOp("docker_bouncer_fix")
+
+    suspend fun setupNginxDocker(mode: String, target: String): ExecResult {
+        require(mode == "docker" || mode == "file") { "Неверный режим источника" }
+        require(CrowdSecValidation.isValidNginxTarget(target)) { "Некорректное имя контейнера или путь к логам" }
+        return filterOp("nginx_docker_setup", mapOf("MODE" to mode, "TARGET" to target.trim()), 360_000)
+    }
+
+    suspend fun removeNginxDocker(): ExecResult = filterOp("nginx_docker_remove")
+
+    suspend fun setNginxPreset(preset: String, enabled: Boolean): ExecResult {
+        require(preset in listOf("sensitive", "scanner", "flood", "auth_bf", "bad_methods")) { "Неизвестный пресет" }
+        return filterOp("nginx_preset", mapOf("PRESET" to preset, "ENABLE" to if (enabled) "1" else "0"))
+    }
+
+    suspend fun readFilter(kind: String, name: String): String {
+        require(CrowdSecValidation.isValidFilterFileName(kind, name)) { "Некорректное имя файла фильтра" }
+        val r = filterOp("read", mapOf("KIND" to kind, "NAME" to name.trim()), 45_000)
+        if (!r.ok || !r.stdout.contains("@@CONTENT")) {
+            throw IOException(r.combined.ifBlank { "Не удалось прочитать файл фильтра" })
+        }
+        return r.stdout
+            .substringAfter("@@CONTENT\n", "")
+            .substringBeforeLast("@@END")
+            .trimEnd('\n')
+    }
+
+    suspend fun saveFilter(kind: String, name: String, content: String): ExecResult {
+        require(CrowdSecValidation.isValidFilterFileName(kind, name)) { "Некорректное имя файла фильтра" }
+        require(content.isNotBlank()) { "Содержимое YAML не может быть пустым" }
+        val normalized = content.replace("\r\n", "\n").trimEnd() + "\n"
+        val b64 = Base64.encodeToString(normalized.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
+        return filterOp("save", mapOf("KIND" to kind, "NAME" to name.trim(), "CONTENT_B64" to b64))
+    }
+
+    suspend fun deleteFilter(kind: String, name: String): ExecResult {
+        require(kind != "bouncer") { "Конфиг баунсера нельзя удалить" }
+        require(CrowdSecValidation.isValidFilterFileName(kind, name)) { "Некорректное имя файла фильтра" }
+        return filterOp("delete", mapOf("KIND" to kind, "NAME" to name.trim()))
+    }
 
     companion object {
         val POPULAR_COLLECTIONS = listOf(
@@ -488,6 +679,40 @@ class CrowdSecClient(private val serverId: String) {
             val profKv = parseKv(sections["PROFILE"].orEmpty())
             val pbKv = parseKv(sections["PORTBIND"].orEmpty())
             val modKv = parseKv(sections["MODULES"].orEmpty())
+            val dnKv = parseKv(sections["DOCKER_NGINX"].orEmpty())
+
+            val dockerContainers = sections["DOCKER_CONTAINERS"].orEmpty().mapNotNull { line ->
+                val f = line.split('\t')
+                if (f.isEmpty() || f[0].isBlank()) null else DockerContainerRef(
+                    name = f[0],
+                    image = f.getOrElse(1) { "" },
+                    ports = f.getOrElse(2) { "" },
+                )
+            }
+
+            val customFilters = sections["CUSTOM_FILTERS"].orEmpty().mapNotNull { line ->
+                val f = line.split('\t')
+                if (f.size < 3 || f[1].isBlank()) null else CustomFilterEntry(
+                    kind = f[0],
+                    name = f[1],
+                    path = f[2],
+                    sizeBytes = f.getOrElse(3) { "0" }.toLongOrNull() ?: 0L,
+                )
+            }
+
+            val nginxDocker = NginxDockerStatus(
+                dockerInstalled = dnKv["docker"] == "yes",
+                bouncerDockerOk = dnKv["bouncer_docker_ok"] == "yes",
+                dockerWhitelist = dnKv["docker_whitelist"] == "yes",
+                nginxCollection = dnKv["nginx_collection"] == "yes",
+                acquisMode = dnKv["acquis_mode"].orEmpty().ifEmpty { "none" },
+                acquisTarget = dnKv["acquis_target"].orEmpty(),
+                presetSensitive = dnKv["preset_sensitive"] == "yes",
+                presetScanner = dnKv["preset_scanner"] == "yes",
+                presetFlood = dnKv["preset_flood"] == "yes",
+                presetAuthBf = dnKv["preset_auth_bf"] == "yes",
+                presetBadMethods = dnKv["preset_bad_methods"] == "yes",
+            )
 
             val bouncers = sections["BOUNCERS"].orEmpty().drop(1).mapNotNull { line ->
                 val f = parseCsvRow(line)
@@ -544,6 +769,7 @@ class CrowdSecClient(private val serverId: String) {
 
             return CrowdSecStatus(
                 installed = first("INSTALLED") == "yes",
+                installingOnServer = first("INSTALLING") == "yes",
                 version = first("VERSION"),
                 engineState = first("ENGINE").ifEmpty { "inactive" },
                 bouncerService = first("BOUNCER_SVC").ifEmpty { "none" },
@@ -564,6 +790,9 @@ class CrowdSecClient(private val serverId: String) {
                 longBfEnabled = modKv["long_bf"] == "yes",
                 ipv6ToRangeEnabled = modKv["ipv6_to_range"] == "yes",
                 dockerLogsEnabled = modKv["docker_logs"] == "yes",
+                nginxDocker = nginxDocker,
+                dockerContainers = dockerContainers,
+                customFilters = customFilters,
             )
         }
 

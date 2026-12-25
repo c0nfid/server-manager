@@ -58,9 +58,9 @@ import com.srvmanager.app.ui.common.LabeledValue
 import com.srvmanager.app.ui.common.OutputBlock
 import com.srvmanager.app.ui.common.SectionCard
 import com.srvmanager.app.ui.common.StatusDot
-import com.srvmanager.app.ui.common.StepsCard
 import com.srvmanager.app.ui.common.formatKb
 import com.srvmanager.app.ui.common.formatUptime
+import com.srvmanager.app.ui.tasks.ScopeTaskCard
 import com.srvmanager.app.ui.theme.StatusColors
 import java.util.Locale
 
@@ -92,12 +92,14 @@ fun ProcessesScreen(serverId: String, onBack: () -> Unit) {
         },
     ) { padding ->
         Column(Modifier.fillMaxSize().padding(padding)) {
-            if (state.loading || state.busy != null || state.detailsLoading) LinearProgressIndicator(Modifier.fillMaxWidth())
-            state.lastStep?.let {
-                Column(Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
-                    StepsCard(listOf(it), title = "Последнее действие")
-                    if (it.ok != null) TextButton(onClick = { vm.dismissStep() }) { Text("Скрыть") }
-                }
+            if (state.loading || state.detailsLoading) LinearProgressIndicator(Modifier.fillMaxWidth())
+            state.task?.let { task ->
+                ScopeTaskCard(
+                    task = task,
+                    onDismiss = { vm.dismissTask() },
+                    onCancel = { vm.cancelTask() },
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                )
             }
             if (service != null) {
                 ServiceDetail(

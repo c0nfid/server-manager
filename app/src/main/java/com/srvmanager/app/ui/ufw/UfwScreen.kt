@@ -60,8 +60,8 @@ import com.srvmanager.app.ui.common.ErrorCard
 import com.srvmanager.app.ui.common.OutputBlock
 import com.srvmanager.app.ui.common.SectionCard
 import com.srvmanager.app.ui.common.StatusDot
-import com.srvmanager.app.ui.common.StepsCard
 import com.srvmanager.app.ui.common.TextInputDialog
+import com.srvmanager.app.ui.tasks.ScopeTaskCard
 import com.srvmanager.app.ui.theme.StatusColors
 
 private sealed interface UfwDialog {
@@ -101,12 +101,15 @@ fun UfwScreen(serverId: String, onBack: () -> Unit) {
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            if (state.loading || busy) {
+            if (state.loading) {
                 LinearProgressIndicator(Modifier.fillMaxWidth())
-                state.busy?.let { Text("Выполняется: $it", style = MaterialTheme.typography.bodySmall) }
             }
+            ScopeTaskCard(
+                task = state.task,
+                onDismiss = { vm.dismissTask() },
+                onCancel = { vm.cancelTask() },
+            )
             state.error?.let { ErrorCard(it, onRetry = { vm.refresh() }) }
-            if (state.steps.isNotEmpty()) StepsCard(state.steps, title = "Последняя операция")
 
             val status = state.status
             if (status != null && !status.installed) {

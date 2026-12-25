@@ -34,7 +34,6 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -75,6 +74,7 @@ import com.srvmanager.app.ui.common.StatusDot
 import com.srvmanager.app.ui.common.TextInputDialog
 import com.srvmanager.app.ui.common.formatDateTime
 import com.srvmanager.app.ui.common.formatKb
+import com.srvmanager.app.ui.tasks.ScopeTaskCard
 import com.srvmanager.app.ui.theme.StatusColors
 
 private sealed interface PbDialog {
@@ -111,15 +111,15 @@ fun PortBindScreen(serverId: String, onBack: () -> Unit) {
             contentPadding = PaddingValues(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            if (state.loading || busy) {
+            if (state.loading) {
+                item { LinearProgressIndicator(Modifier.fillMaxWidth()) }
+            }
+            if (state.task != null) {
                 item {
-                    Column {
-                        LinearProgressIndicator(Modifier.fillMaxWidth())
-                        state.busy?.let {
-                            Spacer(Modifier.height(4.dp))
-                            Text("Выполняется: $it", style = MaterialTheme.typography.bodySmall)
-                        }
-                    }
+                    ScopeTaskCard(
+                        task = state.task,
+                        onDismiss = { vm.dismissTask() },
+                    )
                 }
             }
             state.error?.let { e -> item { ErrorCard(e, onRetry = { vm.reload() }) } }

@@ -54,6 +54,8 @@ import com.srvmanager.app.ssh.SshManager
 import com.srvmanager.app.ui.common.AppScaffold
 import com.srvmanager.app.ui.common.ErrorCard
 import com.srvmanager.app.ui.common.StatusDot
+import com.srvmanager.app.ui.tasks.ActiveTasksBanner
+import com.srvmanager.app.ui.tasks.TasksTopBarButton
 import com.srvmanager.app.ui.theme.StatusColors
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -102,6 +104,7 @@ fun ServerListScreen(
     onKeys: () -> Unit,
     onBackup: () -> Unit,
     onCrowdSecOverview: () -> Unit,
+    onTasks: () -> Unit,
 ) {
     val data by Graph.repo.data.collectAsStateWithLifecycle()
     val reach by Reachability.states.collectAsStateWithLifecycle()
@@ -121,6 +124,7 @@ fun ServerListScreen(
         title = "Серверы",
         subtitle = "${data.servers.size} в списке",
         actions = {
+            TasksTopBarButton(onClick = onTasks)
             IconButton(onClick = onCrowdSecOverview) {
                 Icon(Icons.Filled.Shield, contentDescription = "Сводка CrowdSec по серверам")
             }
@@ -139,6 +143,10 @@ fun ServerListScreen(
         },
     ) { padding ->
         Column(Modifier.fillMaxSize().padding(padding)) {
+            ActiveTasksBanner(
+                onClick = onTasks,
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+            )
             Graph.repo.loadError?.let {
                 ErrorCard(IllegalStateException(it), onRetry = null, modifier = Modifier.padding(16.dp))
             }

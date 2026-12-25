@@ -2,7 +2,6 @@ package com.srvmanager.app.ui.docker
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
-import com.srvmanager.app.Graph
 import com.srvmanager.app.docker.ComposeProject
 import com.srvmanager.app.docker.Container
 import com.srvmanager.app.docker.ContainerStats
@@ -13,7 +12,8 @@ import com.srvmanager.app.docker.DockerProbe
 import com.srvmanager.app.docker.DockerVolume
 import com.srvmanager.app.ssh.ExecResult
 import com.srvmanager.app.ssh.friendlyMessage
-import com.srvmanager.app.ui.common.Step
+import com.srvmanager.app.tasks.BgTask
+import com.srvmanager.app.tasks.TaskManager
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -41,7 +41,7 @@ class DockerViewModel(private val serverId: String) : ViewModel() {
         val volumes: List<DockerVolume> = emptyList(),
         val networks: List<DockerNetwork> = emptyList(),
         val busy: String? = null,
-        val lastStep: Step? = null,
+        val task: BgTask? = null,
         val detail: Detail? = null,
     )
 
@@ -49,8 +49,24 @@ class DockerViewModel(private val serverId: String) : ViewModel() {
     private val _state = MutableStateFlow(UiState())
     val state = _state.asStateFlow()
     private var loadJob: Job? = null
+    private var seenRunningTaskId: String? = null
+    private var pendingReprobe: Boolean = false
 
     init {
+        viewModelScope.launch {
+            TaskManager.tasks.collect {
+                val current = TaskManager.latestFor(serverId, SCOPE)
+                val active = current?.takeIf { it.isRunning }
+                if (active != null) seenRunningTaskId = active.id
+                _state.update { it.copy(task = current, busy = active?.title) }
+                if (current != null && !current.isRunning && current.id == seenRunningTaskId) {
+                    seenRunningTaskId = null
+                    val reprobe = pendingReprobe || _state.value.probe?.let { !it.agentInstalled || !it.dockerInstalled } == true
+                    pendingReprobe = false
+                    if (reprobe) probe() else refresh()
+                }
+            }
+        }
         probe()
     }
 
@@ -113,21 +129,21 @@ class DockerViewModel(private val serverId: String) : ViewModel() {
     }
 
     private fun operation(title: String, reprobe: Boolean = false, block: suspend () -> ExecResult) {
-        if (_state.value.busy != null) return
-        _state.update { it.copy(busy = title, lastStep = Step(title, null)) }
-        Graph.appScope.launch {
-            val step = try {
-                val r = block()
-                Step(title, r.ok, r.combined.trim().takeLast(4000))
-            } catch (e: Exception) {
-                Step(title, false, e.friendlyMessage())
-            }
-            _state.update { it.copy(busy = null, lastStep = step) }
-            if (reprobe) probe() else refresh()
-        }
+        if (reprobe) pendingReprobe = true
+        TaskManager.launchExec(
+            serverId = serverId,
+            scope = SCOPE,
+            title = title,
+            route = "server/$serverId/docker",
+            cancellable = true,
+        ) { block() }
     }
 
-    fun dismissStep() = _state.update { it.copy(lastStep = null) }
+    fun dismissTask() = TaskManager.dismissInScope(serverId, SCOPE)
+
+    fun cancelTask() {
+        _state.value.task?.let { TaskManager.cancel(it.id) }
+    }
 
     fun installAgent() = operation("Установка модуля srvmgr-docker ${DockerClient.bundledVersion}", reprobe = true) {
         client.installAgent()
@@ -174,4 +190,8 @@ class DockerViewModel(private val serverId: String) : ViewModel() {
     fun showComposeLogs(project: ComposeProject) = showDetail("Логи ${project.name}") { client.composeLogs(project) }
 
     fun closeDetail() = _state.update { it.copy(detail = null) }
+
+    companion object {
+        const val SCOPE = "docker"
+    }
 }

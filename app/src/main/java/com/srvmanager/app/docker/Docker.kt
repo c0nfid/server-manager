@@ -9,8 +9,6 @@ import com.srvmanager.app.ssh.ExecResult
 import com.srvmanager.app.ssh.Scripts
 import com.srvmanager.app.ssh.Sh
 import com.srvmanager.app.ssh.SshManager
-import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -93,9 +91,8 @@ class DockerClient(private val serverId: String) {
     private suspend fun agent(vararg args: String, timeoutMs: Long = 60_000): ExecResult =
         run("$AGENT ${Sh.join(args.toList())}", useRoot, timeoutMs)
 
-    /** Изменяющие команды не прерываются при уходе с экрана. */
     private suspend fun agentChange(vararg args: String, timeoutMs: Long = 600_000): ExecResult =
-        withContext(NonCancellable) { agent(*args, timeoutMs = timeoutMs) }
+        agent(*args, timeoutMs = timeoutMs)
 
     private fun requireOk(r: ExecResult): String {
         if (!r.ok) throw IOException(r.stderr.trim().ifBlank { r.stdout.trim() }.ifBlank { "код ${r.exitCode}" })
@@ -210,18 +207,16 @@ class DockerClient(private val serverId: String) {
             "docker_agent_install.sh",
             mapOf("AG_B64" to Base64.encodeToString(bytes, Base64.NO_WRAP), "AG_SHA256" to sha),
         )
-        return withContext(NonCancellable) { run(script, asRoot = true, timeoutMs = 120_000) }
+        return run(script, asRoot = true, timeoutMs = 120_000)
     }
 
     suspend fun installDocker(addUser: String?): ExecResult {
         val vars = if (addUser.isNullOrBlank()) emptyMap() else mapOf("ADDUSER" to addUser)
-        return withContext(NonCancellable) { run(Scripts.build("docker_install.sh", vars), asRoot = true, timeoutMs = 1_200_000) }
+        return run(Scripts.build("docker_install.sh", vars), asRoot = true, timeoutMs = 1_200_000)
     }
 
     suspend fun addToDockerGroup(user: String): ExecResult {
-        val r = withContext(NonCancellable) {
-            run(Scripts.build("docker_group.sh", mapOf("ADDUSER" to user)), asRoot = true, timeoutMs = 60_000)
-        }
+        val r = run(Scripts.build("docker_group.sh", mapOf("ADDUSER" to user)), asRoot = true, timeoutMs = 60_000)
         // Новая группа действует только в новой SSH-сессии.
         if (r.ok) SshManager.disconnect(serverId)
         return r

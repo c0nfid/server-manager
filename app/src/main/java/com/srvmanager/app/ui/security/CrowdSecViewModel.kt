@@ -2,40 +2,65 @@ package com.srvmanager.app.ui.security
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
-import com.srvmanager.app.Graph
 import com.srvmanager.app.crowdsec.CrowdSecAnalytics
 import com.srvmanager.app.crowdsec.CrowdSecClient
 import com.srvmanager.app.crowdsec.CrowdSecLookupResult
 import com.srvmanager.app.crowdsec.CrowdSecStatus
+import com.srvmanager.app.crowdsec.CustomFilterEntry
 import com.srvmanager.app.ssh.ExecResult
 import com.srvmanager.app.ssh.friendlyMessage
-import com.srvmanager.app.ui.common.Step
+import com.srvmanager.app.tasks.BgTask
+import com.srvmanager.app.tasks.TaskManager
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
+data class FilterEditorState(
+    val kind: String,
+    val name: String,
+    val path: String,
+    val isNew: Boolean,
+    val loading: Boolean = false,
+    val content: String = "",
+    val error: String? = null,
+)
+
 class CrowdSecViewModel(private val serverId: String) : ViewModel() {
     data class UiState(
         val loading: Boolean = true,
         val analyticsLoading: Boolean = false,
         val busy: String? = null,
+        val task: BgTask? = null,
         val status: CrowdSecStatus? = null,
         val analytics: CrowdSecAnalytics? = null,
         val days: Int = 1,
         val lookupBusy: Boolean = false,
         val lookup: CrowdSecLookupResult? = null,
         val lookupError: String? = null,
+        val filterEditor: FilterEditorState? = null,
         val error: Throwable? = null,
-        val steps: List<Step> = emptyList(),
     )
 
     private val client = CrowdSecClient(serverId)
     private val _state = MutableStateFlow(UiState())
     val state = _state.asStateFlow()
+    private var seenRunningTaskId: String? = null
 
     init {
+        viewModelScope.launch {
+            TaskManager.tasks.collect {
+                val current = TaskManager.latestFor(serverId, SCOPE)
+                val active = current?.takeIf { it.isRunning }
+                if (active != null) seenRunningTaskId = active.id
+                _state.update { it.copy(task = current, busy = active?.title) }
+                if (current != null && !current.isRunning && current.id == seenRunningTaskId) {
+                    seenRunningTaskId = null
+                    refresh()
+                }
+            }
+        }
         refresh()
     }
 
@@ -91,20 +116,20 @@ class CrowdSecViewModel(private val serverId: String) : ViewModel() {
 
     fun clearLookup() = _state.update { it.copy(lookup = null, lookupError = null) }
 
+    fun dismissTask() = TaskManager.dismissInScope(serverId, SCOPE)
+
+    fun cancelTask() {
+        _state.value.task?.let { TaskManager.cancel(it.id) }
+    }
+
     private fun runOp(title: String, block: suspend () -> ExecResult) {
-        if (_state.value.busy != null) return
-        _state.update { it.copy(busy = title, steps = listOf(Step(title, null))) }
-        Graph.appScope.launch {
-            try {
-                val r = block()
-                _state.update { it.copy(steps = listOf(Step(title, r.ok, r.combined.trim()))) }
-            } catch (e: Exception) {
-                _state.update { it.copy(steps = listOf(Step(title, false, e.friendlyMessage()))) }
-            } finally {
-                _state.update { it.copy(busy = null) }
-                refresh()
-            }
-        }
+        TaskManager.launchExec(
+            serverId = serverId,
+            scope = SCOPE,
+            title = title,
+            route = "server/$serverId/security/crowdsec",
+            cancellable = true,
+        ) { block() }
     }
 
     fun install(banHours: Int, escalate: Boolean, syncPortBind: Boolean, longBf: Boolean, ipv6Range: Boolean) =
@@ -151,4 +176,85 @@ class CrowdSecViewModel(private val serverId: String) : ViewModel() {
     fun enroll(key: String) = runOp("Подключение к CrowdSec Console") { client.enroll(key) }
 
     fun syncPortBind() = runOp("Согласование CrowdSec с PortBind / PortBind6") { client.syncPortBind() }
+
+    // ---------------------------------------------------------- Nginx Docker & Custom YAML Filters
+
+    fun fixDockerBouncer() = runOp("Настройка баунсера CrowdSec для Docker") { client.fixDockerBouncer() }
+
+    fun setupNginxDocker(mode: String, target: String) =
+        runOp("Подключение логов Nginx Docker ($target)") { client.setupNginxDocker(mode, target) }
+
+    fun removeNginxDocker() = runOp("Отключение сбора логов Nginx Docker") { client.removeNginxDocker() }
+
+    fun setNginxPreset(preset: String, label: String, enabled: Boolean) =
+        runOp(if (enabled) "Включение фильтра Nginx: $label" else "Отключение фильтра Nginx: $label") {
+            client.setNginxPreset(preset, enabled)
+        }
+
+    fun openFilter(entry: CustomFilterEntry) {
+        _state.update {
+            it.copy(
+                filterEditor = FilterEditorState(
+                    kind = entry.kind,
+                    name = entry.name,
+                    path = entry.path,
+                    isNew = false,
+                    loading = true,
+                ),
+            )
+        }
+        viewModelScope.launch {
+            try {
+                val text = client.readFilter(entry.kind, entry.name)
+                _state.update { s ->
+                    val ed = s.filterEditor
+                    if (ed != null && ed.kind == entry.kind && ed.name == entry.name) {
+                        s.copy(filterEditor = ed.copy(loading = false, content = text, error = null))
+                    } else {
+                        s
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _state.update { s ->
+                    val ed = s.filterEditor
+                    if (ed != null && ed.kind == entry.kind && ed.name == entry.name) {
+                        s.copy(filterEditor = ed.copy(loading = false, error = e.friendlyMessage()))
+                    } else {
+                        s
+                    }
+                }
+            }
+        }
+    }
+
+    fun openNewFilter(kind: String, name: String, templateYaml: String) {
+        _state.update {
+            it.copy(
+                filterEditor = FilterEditorState(
+                    kind = kind,
+                    name = name.trim(),
+                    path = "",
+                    isNew = true,
+                    loading = false,
+                    content = templateYaml,
+                ),
+            )
+        }
+    }
+
+    fun closeFilterEditor() = _state.update { it.copy(filterEditor = null) }
+
+    fun saveFilter(kind: String, name: String, content: String) {
+        closeFilterEditor()
+        runOp("Сохранение фильтра $name") { client.saveFilter(kind, name, content) }
+    }
+
+    fun deleteFilter(entry: CustomFilterEntry) =
+        runOp("Удаление фильтра ${entry.name}") { client.deleteFilter(entry.kind, entry.name) }
+
+    companion object {
+        const val SCOPE = "crowdsec"
+    }
 }

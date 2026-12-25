@@ -54,12 +54,14 @@ import com.srvmanager.app.crowdsec.countryFlag
 import com.srvmanager.app.crowdsec.shortScenario
 import com.srvmanager.app.data.Server
 import com.srvmanager.app.ssh.friendlyMessage
+import com.srvmanager.app.tasks.BgTask
+import com.srvmanager.app.tasks.TaskManager
 import com.srvmanager.app.ui.common.AppScaffold
 import com.srvmanager.app.ui.common.SectionCard
 import com.srvmanager.app.ui.common.StatusDot
 import com.srvmanager.app.ui.common.Step
-import com.srvmanager.app.ui.common.StepsCard
 import com.srvmanager.app.ui.common.formatBytes
+import com.srvmanager.app.ui.tasks.ScopeTaskCard
 import com.srvmanager.app.ui.theme.StatusColors
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -100,14 +102,33 @@ class CrowdSecOverviewViewModel : ViewModel() {
         val refreshing: Boolean = false,
         val items: List<ServerCrowdSecState> = emptyList(),
         val massBanBusy: Boolean = false,
-        val massBanSteps: List<Step> = emptyList(),
+        val task: BgTask? = null,
     )
 
     private val _state = MutableStateFlow(UiState())
     val state = _state.asStateFlow()
+    private var seenRunningTaskId: String? = null
 
     init {
+        viewModelScope.launch {
+            TaskManager.tasks.collect {
+                val current = TaskManager.latestFor(null, SCOPE)
+                val active = current?.takeIf { it.isRunning }
+                if (active != null) seenRunningTaskId = active.id
+                _state.update { it.copy(task = current, massBanBusy = active != null) }
+                if (current != null && !current.isRunning && current.id == seenRunningTaskId) {
+                    seenRunningTaskId = null
+                    refreshAll()
+                }
+            }
+        }
         refreshAll()
+    }
+
+    fun dismissTask() = TaskManager.dismissInScope(null, SCOPE)
+
+    fun cancelTask() {
+        _state.value.task?.let { TaskManager.cancel(it.id) }
     }
 
     fun refreshAll() {
@@ -146,15 +167,16 @@ class CrowdSecOverviewViewModel : ViewModel() {
     /** Массовый бан IP/подсети сразу на всех серверах, где запущен CrowdSec. */
     fun banEverywhere(target: String, duration: String, reason: String) {
         val activeServers = _state.value.items.filter { it.summary?.running == true }.map { it.server }
-        if (activeServers.isEmpty() || _state.value.massBanBusy) return
-        _state.update {
-            it.copy(
-                massBanBusy = true,
-                massBanSteps = activeServers.map { s -> Step("${s.displayName}: бан $target ($duration)", null) },
-            )
-        }
-        Graph.appScope.launch {
-            coroutineScope {
+        if (activeServers.isEmpty()) return
+        TaskManager.launchSteps(
+            serverId = null,
+            scope = SCOPE,
+            title = "Массовый бан $target ($duration) на ${activeServers.size} серв.",
+            route = "crowdsec-overview",
+            cancellable = true,
+            initialSteps = activeServers.map { s -> Step("${s.displayName}: бан $target ($duration)", null) },
+        ) {
+            val results = coroutineScope {
                 activeServers.mapIndexed { idx, server ->
                     async(Dispatchers.IO) {
                         val step = try {
@@ -167,17 +189,17 @@ class CrowdSecOverviewViewModel : ViewModel() {
                         } catch (e: Exception) {
                             Step("${server.displayName}: бан $target ($duration)", false, e.friendlyMessage())
                         }
-                        _state.update { cur ->
-                            val next = cur.massBanSteps.toMutableList()
-                            if (idx < next.size) next[idx] = step
-                            cur.copy(massBanSteps = next)
-                        }
+                        updateStep(idx, step)
+                        step.ok == true
                     }
                 }.awaitAll()
             }
-            _state.update { it.copy(massBanBusy = false) }
-            refreshAll()
+            results.all { it }
         }
+    }
+
+    companion object {
+        const val SCOPE = "crowdsec-overview"
     }
 }
 
@@ -262,12 +284,14 @@ fun CrowdSecOverviewScreen(
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            if (state.refreshing || state.massBanBusy) {
+            if (state.refreshing) {
                 LinearProgressIndicator(Modifier.fillMaxWidth())
             }
-            if (state.massBanSteps.isNotEmpty()) {
-                StepsCard(state.massBanSteps, title = "Массовый бан по серверам")
-            }
+            ScopeTaskCard(
+                task = state.task,
+                onDismiss = { vm.dismissTask() },
+                onCancel = { vm.cancelTask() },
+            )
 
             if (state.items.isEmpty()) {
                 SectionCard(title = "Нет серверов", icon = Icons.Filled.Dns) {

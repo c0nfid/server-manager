@@ -67,6 +67,8 @@ import com.srvmanager.app.ui.common.ErrorCard
 import com.srvmanager.app.ui.common.LabeledValue
 import com.srvmanager.app.ui.common.SectionCard
 import com.srvmanager.app.ui.common.formatDateTime
+import com.srvmanager.app.ui.tasks.ActiveTasksBanner
+import com.srvmanager.app.ui.tasks.TasksTopBarButton
 import com.srvmanager.app.ui.theme.StatusColors
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -140,6 +142,7 @@ fun ServerDetailScreen(
     onProcesses: () -> Unit,
     onDocker: () -> Unit,
     onKopia: () -> Unit,
+    onTasks: () -> Unit,
 ) {
     val vm: ServerDetailViewModel = viewModel(key = "detail-$serverId") { ServerDetailViewModel(serverId) }
     val state by vm.state.collectAsStateWithLifecycle()
@@ -160,6 +163,7 @@ fun ServerDetailScreen(
         subtitle = current.address,
         onBack = onBack,
         actions = {
+            TasksTopBarButton(onClick = onTasks)
             IconButton(onClick = onEdit) { Icon(Icons.Filled.Edit, contentDescription = "Редактировать") }
         },
     ) { padding ->
@@ -171,6 +175,7 @@ fun ServerDetailScreen(
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
+            ActiveTasksBanner(serverId = serverId, onClick = onTasks)
             Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 ActionTile("Терминал", Icons.Filled.Terminal, Modifier.weight(1f), onTerminal)
                 ActionTile("Файлы SFTP", Icons.Filled.Folder, Modifier.weight(1f), onSftp)

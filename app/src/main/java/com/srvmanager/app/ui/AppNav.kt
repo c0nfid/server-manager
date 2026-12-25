@@ -23,6 +23,7 @@ import com.srvmanager.app.ui.servers.ServerDetailScreen
 import com.srvmanager.app.ui.servers.ServerEditScreen
 import com.srvmanager.app.ui.servers.ServerListScreen
 import com.srvmanager.app.ui.sftp.SftpScreen
+import com.srvmanager.app.ui.tasks.TasksScreen
 import com.srvmanager.app.ui.terminal.TerminalScreen
 import com.srvmanager.app.ui.ufw.UfwScreen
 
@@ -41,6 +42,17 @@ fun AppNav() {
                 onKeys = { nav.navigate("keys") },
                 onBackup = { nav.navigate("backup") },
                 onCrowdSecOverview = { nav.navigate("crowdsec-overview") },
+                onTasks = { nav.navigate("tasks") },
+            )
+        }
+        composable("tasks") {
+            TasksScreen(
+                onBack = { nav.back() },
+                onOpenRoute = { route ->
+                    nav.navigate(route) {
+                        launchSingleTop = true
+                    }
+                },
             )
         }
         composable("crowdsec-overview") {
@@ -79,6 +91,7 @@ fun AppNav() {
                 onProcesses = { nav.navigate("server/$id/processes") },
                 onDocker = { nav.navigate("server/$id/docker") },
                 onKopia = { nav.navigate("server/$id/kopia") },
+                onTasks = { nav.navigate("tasks") },
             )
         }
         composable(

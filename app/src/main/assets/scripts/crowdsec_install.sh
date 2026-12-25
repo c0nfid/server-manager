@@ -17,26 +17,36 @@ case "$BAN_HOURS" in ''|*[!0-9]*) die "Неверная длительность
 [ "$BAN_HOURS" -ge 1 ] && [ "$BAN_HOURS" -le 8760 ] || die "Длительность бана: 1–8760 ч"
 
 # 1. Установка базовых утилит и официального репозитория CrowdSec.
+echo "[1/6] Подготовка репозитория и установка CrowdSec + Firewall Bouncer..."
 if command -v apt-get >/dev/null 2>&1; then
+  echo "[1/6] apt-get update..."
   apt-get update -q
+  echo "[1/6] Установка базовых пакетов (curl, gnupg, ca-certificates)..."
   apt-get install -y -q ca-certificates curl gnupg apt-transport-https
+  echo "[2/6] Подключение официального репозитория CrowdSec..."
   curl -fsSL https://install.crowdsec.net | bash
+  echo "[2/6] Установка пакета crowdsec..."
   apt-get install -y -q crowdsec
   if command -v nft >/dev/null 2>&1; then
     BOUNCER_PKG="crowdsec-firewall-bouncer-nftables"
   else
     BOUNCER_PKG="crowdsec-firewall-bouncer-iptables"
   fi
-  echo "Установка $BOUNCER_PKG..."
+  echo "[3/6] Установка $BOUNCER_PKG..."
   apt-get install -y -q "$BOUNCER_PKG"
 elif command -v dnf >/dev/null 2>&1 || command -v yum >/dev/null 2>&1; then
   PM=dnf; command -v dnf >/dev/null 2>&1 || PM=yum
+  echo "[1/6] Установка базовых пакетов ($PM)..."
   "$PM" install -y ca-certificates curl
+  echo "[2/6] Подключение официального репозитория CrowdSec..."
   curl -fsSL https://install.crowdsec.net | bash
+  echo "[2/6] Установка пакета crowdsec..."
   "$PM" install -y crowdsec
   if command -v nft >/dev/null 2>&1; then
+    echo "[3/6] Установка crowdsec-firewall-bouncer-nftables..."
     "$PM" install -y crowdsec-firewall-bouncer-nftables
   else
+    echo "[3/6] Установка crowdsec-firewall-bouncer-iptables..."
     "$PM" install -y crowdsec-firewall-bouncer-iptables
   fi
 else
@@ -44,6 +54,7 @@ else
 fi
 
 # 2. Локальный whitelist собственных публичных IP сервера (защита от самоблокировки).
+echo "[4/6] Настройка белого списка сервера и профилей бана (${BAN_HOURS}ч)..."
 mkdir -p /etc/crowdsec/parsers/s02-enrich
 WL=/etc/crowdsec/parsers/s02-enrich/01-local-whitelist.yaml
 if [ ! -f "$WL" ]; then
@@ -278,7 +289,8 @@ fi
 SYNC
 chmod 0755 /usr/local/sbin/srvmgr-crowdsec-portbind-sync
 
-# 5. Согласование с PortBind/PortBind6 и проверка конфигурации.
+# 5. Согласование с PortBind/PortBind6, Docker и проверка конфигурации.
+echo "[5/6] Настройка хуков bouncer (PortBind / Docker) и проверка конфигурации..."
 if [ "$SYNC_PORTBIND" = "1" ]; then
   # Убеждаемся, что nftables-баунсер включает input + forward и не ломает чужие таблицы.
   CFG=/etc/crowdsec/bouncers/crowdsec-firewall-bouncer.yaml
@@ -292,6 +304,7 @@ if [ "$SYNC_PORTBIND" = "1" ]; then
   /usr/local/sbin/srvmgr-crowdsec-portbind-sync || true
 fi
 
+echo "[6/6] Проверка crowdsec -t и запуск служб..."
 crowdsec -t
 systemctl enable --now crowdsec
 systemctl reload crowdsec 2>/dev/null || systemctl restart crowdsec

@@ -43,6 +43,7 @@ import com.srvmanager.app.ui.common.ConfirmDialog
 import com.srvmanager.app.ui.common.OutputBlock
 import com.srvmanager.app.ui.common.SectionCard
 import com.srvmanager.app.ui.common.StatusDot
+import com.srvmanager.app.ui.tasks.ScopeTaskCard
 import com.srvmanager.app.ui.theme.StatusColors
 
 @Composable
@@ -54,7 +55,15 @@ fun PortBind6Card(serverId: String) {
     val status = state.status
 
     SectionCard(title = "IPv4 → IPv6 (realm)", icon = Icons.Filled.Router) {
-        if (state.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
+        if (state.loading) LinearProgressIndicator(Modifier.fillMaxWidth())
+        if (state.task != null) {
+            ScopeTaskCard(
+                task = state.task,
+                onDismiss = { vm.dismissTask() },
+                onCancel = { vm.cancelTask() },
+            )
+            Spacer(Modifier.height(8.dp))
+        }
         Row(verticalAlignment = Alignment.CenterVertically) {
             StatusDot(
                 when (status?.status) {
