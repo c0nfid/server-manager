@@ -49,6 +49,100 @@ data class CrowdSecAlert(
     val createdAt: String,
 )
 
+data class TimelinePoint(val label: String, val count: Int)
+
+data class CountEntry(val label: String, val count: Int)
+
+data class TopIpEntry(
+    val ip: String,
+    val country: String,
+    val count: Int,
+    val lastScenario: String,
+    val asName: String = "",
+)
+
+data class HistoryAlert(
+    val id: String,
+    val createdAt: String,
+    val ip: String,
+    val scenario: String,
+    val country: String,
+    val events: Int,
+    val decisionsCount: Int,
+    val asName: String,
+)
+
+data class NftDrops(
+    val v4ProcessedPkts: Long = 0,
+    val v4ProcessedBytes: Long = 0,
+    val v4CapiPkts: Long = 0,
+    val v4CapiBytes: Long = 0,
+    val v4LocalPkts: Long = 0,
+    val v4LocalBytes: Long = 0,
+    val v6ProcessedPkts: Long = 0,
+    val v6ProcessedBytes: Long = 0,
+    val v6CapiPkts: Long = 0,
+    val v6CapiBytes: Long = 0,
+    val v6LocalPkts: Long = 0,
+    val v6LocalBytes: Long = 0,
+) {
+    val totalCapiPkts: Long get() = v4CapiPkts + v6CapiPkts
+    val totalCapiBytes: Long get() = v4CapiBytes + v6CapiBytes
+    val totalLocalPkts: Long get() = v4LocalPkts + v6LocalPkts
+    val totalLocalBytes: Long get() = v4LocalBytes + v6LocalBytes
+    val totalDroppedPkts: Long get() = totalCapiPkts + totalLocalPkts
+    val totalDroppedBytes: Long get() = totalCapiBytes + totalLocalBytes
+    val totalProcessedPkts: Long get() = v4ProcessedPkts + v6ProcessedPkts
+    val totalProcessedBytes: Long get() = v4ProcessedBytes + v6ProcessedBytes
+}
+
+data class CrowdSecAnalytics(
+    val source: String,
+    val days: Int,
+    val totalAlerts: Int,
+    val uniqueIps: Int,
+    val timeline: List<TimelinePoint>,
+    val topScenarios: List<CountEntry>,
+    val topCountries: List<CountEntry>,
+    val topIps: List<TopIpEntry>,
+    val history: List<HistoryAlert>,
+    val nftDrops: NftDrops,
+)
+
+data class CrowdSecLookupResult(
+    val target: String,
+    val decisions: List<CrowdSecDecision>,
+    val inLocalWhitelist: Boolean,
+    val inPortBindWhitelist: Boolean,
+    val alerts: List<HistoryAlert>,
+)
+
+data class CrowdSecServerSummary(
+    val installed: Boolean,
+    val version: String = "",
+    val engineState: String = "inactive",
+    val bouncerState: String = "none",
+    val localBans: Int = 0,
+    val capiDecisions: Int = 0,
+    val alerts24h: Int = 0,
+    val uniqueIps24h: Int = 0,
+    val timeline: List<TimelinePoint> = emptyList(),
+    val topScenarios: List<CountEntry> = emptyList(),
+    val topCountries: List<CountEntry> = emptyList(),
+    val topIps: List<TopIpEntry> = emptyList(),
+    val capiPkts: Long = 0,
+    val capiBytes: Long = 0,
+    val localPkts: Long = 0,
+    val localBytes: Long = 0,
+    val processedPkts: Long = 0,
+    val processedBytes: Long = 0,
+) {
+    val running: Boolean get() = installed && engineState == "active"
+    val bouncerRunning: Boolean get() = installed && bouncerState == "active"
+    val totalDroppedPkts: Long get() = capiPkts + localPkts
+    val totalDroppedBytes: Long get() = capiBytes + localBytes
+}
+
 data class CrowdSecPortBindCompat(
     val pb4Version: String,
     val pb4Rules: Int,
@@ -104,6 +198,18 @@ data class CrowdSecStatus(
     val bouncerRunning: Boolean get() = bouncerService == "active"
 }
 
+/** Преобразует двухбуквенный код страны (ISO-3166) в эмодзи-флаг. */
+fun countryFlag(iso2: String): String {
+    val code = iso2.trim().uppercase()
+    if (code.length != 2 || !code.all { it in 'A'..'Z' }) return ""
+    val first = Character.toChars(0x1F1E6 + (code[0] - 'A'))
+    val second = Character.toChars(0x1F1E6 + (code[1] - 'A'))
+    return String(first) + String(second)
+}
+
+fun shortScenario(scenario: String): String =
+    scenario.removePrefix("crowdsecurity/").removePrefix("local/")
+
 object CrowdSecValidation {
     private val ipv6Chars = Regex("^[0-9a-fA-F:]+$")
     private val collectionName = Regex("^[a-zA-Z0-9._-]+/[a-zA-Z0-9._-]+$")
@@ -143,6 +249,33 @@ class CrowdSecClient(private val serverId: String) {
             throw IOException(r.combined.ifBlank { "Нет ответа от сервера (код ${r.exitCode})" })
         }
         return parseStatus(r.stdout)
+    }
+
+    suspend fun analytics(days: Int = 1): CrowdSecAnalytics {
+        val d = if (days in listOf(1, 7, 30)) days else 1
+        val r = root(Scripts.build("crowdsec_analytics.sh", mapOf("DAYS" to d.toString())), 60_000)
+        if (!r.stdout.contains("@@END")) {
+            throw IOException(r.combined.ifBlank { "Нет ответа аналитики (код ${r.exitCode})" })
+        }
+        return parseAnalytics(r.stdout)
+    }
+
+    suspend fun lookup(target: String): CrowdSecLookupResult {
+        val clean = target.trim()
+        require(CrowdSecValidation.isValidTarget(clean)) { "Некорректный IP или подсеть" }
+        val r = root(Scripts.build("crowdsec_lookup.sh", mapOf("TARGET" to clean)), 60_000)
+        if (!r.stdout.contains("@@END")) {
+            throw IOException(r.combined.ifBlank { "Нет ответа поиска (код ${r.exitCode})" })
+        }
+        return parseLookup(clean, r.stdout)
+    }
+
+    suspend fun summary(): CrowdSecServerSummary {
+        val r = root(Scripts.build("crowdsec_summary.sh"), 40_000)
+        if (!r.stdout.contains("@@END")) {
+            throw IOException(r.combined.ifBlank { "Нет ответа от сервера (код ${r.exitCode})" })
+        }
+        return parseSummary(r.stdout)
     }
 
     suspend fun install(
@@ -270,10 +403,7 @@ class CrowdSecClient(private val serverId: String) {
             return out
         }
 
-        private fun parseKv(lines: List<String>): Map<String, String> =
-            lines.filter { '=' in it }.associate { it.substringBefore('=').trim() to it.substringAfter('=').trim() }
-
-        fun parseStatus(output: String): CrowdSecStatus {
+        private fun parseSections(output: String, keepBlankFor: Set<String> = emptySet()): Map<String, List<String>> {
             val sections = HashMap<String, MutableList<String>>()
             var current: MutableList<String>? = null
             var keepBlank = false
@@ -284,12 +414,74 @@ class CrowdSecClient(private val serverId: String) {
                     val list = mutableListOf<String>()
                     sections[name] = list
                     current = list
-                    keepBlank = name == "METRICS"
+                    keepBlank = name in keepBlankFor
                 } else if (keepBlank || trimmed.isNotEmpty()) {
                     current?.add(if (keepBlank) raw else trimmed)
                 }
             }
+            return sections
+        }
 
+        private fun parseKv(lines: List<String>): Map<String, String> =
+            lines.filter { '=' in it }.associate { it.substringBefore('=').trim() to it.substringAfter('=').trim() }
+
+        private fun parseDecisionsCsv(lines: List<String>): List<CrowdSecDecision> =
+            lines.drop(1).mapNotNull { line ->
+                val f = parseCsvRow(line)
+                if (f.size < 9 || f[2].isBlank()) null else CrowdSecDecision(
+                    id = f[0],
+                    source = f[1],
+                    scopeValue = f[2],
+                    reason = f[3],
+                    action = f[4],
+                    country = f[5],
+                    autonomousSystem = f[6],
+                    events = f[7],
+                    expiration = f[8],
+                )
+            }
+
+        private fun parseHistoryTsv(lines: List<String>): List<HistoryAlert> =
+            lines.mapNotNull { line ->
+                val f = line.split('\t')
+                if (f.size < 7 || f[2].isBlank()) null else HistoryAlert(
+                    id = f[0],
+                    createdAt = f[1],
+                    ip = f[2],
+                    scenario = f[3],
+                    country = f[4],
+                    events = f[5].toIntOrNull() ?: 0,
+                    decisionsCount = f[6].toIntOrNull() ?: 0,
+                    asName = f.getOrElse(7) { "" },
+                )
+            }
+
+        private fun parseTimelineTsv(lines: List<String>): List<TimelinePoint> =
+            lines.mapNotNull { line ->
+                val f = line.split('\t')
+                if (f.size < 2) null else TimelinePoint(f[0], f[1].toIntOrNull() ?: 0)
+            }
+
+        private fun parseCountTsv(lines: List<String>): List<CountEntry> =
+            lines.mapNotNull { line ->
+                val f = line.split('\t')
+                if (f.size < 2 || f[0].isBlank()) null else CountEntry(f[0], f[1].toIntOrNull() ?: 0)
+            }
+
+        private fun parseTopIpsTsv(lines: List<String>): List<TopIpEntry> =
+            lines.mapNotNull { line ->
+                val f = line.split('\t')
+                if (f.size < 4 || f[0].isBlank()) null else TopIpEntry(
+                    ip = f[0],
+                    country = f[1],
+                    count = f[2].toIntOrNull() ?: 0,
+                    lastScenario = f[3],
+                    asName = f.getOrElse(4) { "" },
+                )
+            }
+
+        fun parseStatus(output: String): CrowdSecStatus {
+            val sections = parseSections(output, keepBlankFor = setOf("METRICS"))
             fun first(name: String) = sections[name]?.firstOrNull().orEmpty()
             val bouncerCfg = parseKv(sections["BOUNCER_CFG"].orEmpty())
             val capiKv = parseKv(sections["CAPI"].orEmpty())
@@ -319,20 +511,7 @@ class CrowdSecClient(private val serverId: String) {
                 )
             }
 
-            val decisions = sections["DECISIONS"].orEmpty().drop(1).mapNotNull { line ->
-                val f = parseCsvRow(line)
-                if (f.size < 9 || f[2].isBlank()) null else CrowdSecDecision(
-                    id = f[0],
-                    source = f[1],
-                    scopeValue = f[2],
-                    reason = f[3],
-                    action = f[4],
-                    country = f[5],
-                    autonomousSystem = f[6],
-                    events = f[7],
-                    expiration = f[8],
-                )
-            }
+            val decisions = parseDecisionsCsv(sections["DECISIONS"].orEmpty())
 
             val alerts = sections["ALERTS"].orEmpty().drop(1).mapNotNull { line ->
                 val f = parseCsvRow(line)
@@ -385,6 +564,77 @@ class CrowdSecClient(private val serverId: String) {
                 longBfEnabled = modKv["long_bf"] == "yes",
                 ipv6ToRangeEnabled = modKv["ipv6_to_range"] == "yes",
                 dockerLogsEnabled = modKv["docker_logs"] == "yes",
+            )
+        }
+
+        fun parseAnalytics(output: String): CrowdSecAnalytics {
+            val sections = parseSections(output)
+            val sum = parseKv(sections["SUMMARY"].orEmpty())
+            val nft = parseKv(sections["NFT_DROPS"].orEmpty())
+            return CrowdSecAnalytics(
+                source = sum["source"].orEmpty().ifEmpty { "none" },
+                days = sum["days"]?.toIntOrNull() ?: 1,
+                totalAlerts = sum["total_alerts"]?.toIntOrNull() ?: 0,
+                uniqueIps = sum["unique_ips"]?.toIntOrNull() ?: 0,
+                timeline = parseTimelineTsv(sections["TIMELINE"].orEmpty()),
+                topScenarios = parseCountTsv(sections["TOP_SCENARIOS"].orEmpty()),
+                topCountries = parseCountTsv(sections["TOP_COUNTRIES"].orEmpty()),
+                topIps = parseTopIpsTsv(sections["TOP_IPS"].orEmpty()),
+                history = parseHistoryTsv(sections["HISTORY"].orEmpty()),
+                nftDrops = NftDrops(
+                    v4ProcessedPkts = nft["v4_processed_pkts"]?.toLongOrNull() ?: 0L,
+                    v4ProcessedBytes = nft["v4_processed_bytes"]?.toLongOrNull() ?: 0L,
+                    v4CapiPkts = nft["v4_capi_pkts"]?.toLongOrNull() ?: 0L,
+                    v4CapiBytes = nft["v4_capi_bytes"]?.toLongOrNull() ?: 0L,
+                    v4LocalPkts = nft["v4_local_pkts"]?.toLongOrNull() ?: 0L,
+                    v4LocalBytes = nft["v4_local_bytes"]?.toLongOrNull() ?: 0L,
+                    v6ProcessedPkts = nft["v6_processed_pkts"]?.toLongOrNull() ?: 0L,
+                    v6ProcessedBytes = nft["v6_processed_bytes"]?.toLongOrNull() ?: 0L,
+                    v6CapiPkts = nft["v6_capi_pkts"]?.toLongOrNull() ?: 0L,
+                    v6CapiBytes = nft["v6_capi_bytes"]?.toLongOrNull() ?: 0L,
+                    v6LocalPkts = nft["v6_local_pkts"]?.toLongOrNull() ?: 0L,
+                    v6LocalBytes = nft["v6_local_bytes"]?.toLongOrNull() ?: 0L,
+                ),
+            )
+        }
+
+        fun parseLookup(target: String, output: String): CrowdSecLookupResult {
+            val sections = parseSections(output)
+            val wl = parseKv(sections["WHITELIST"].orEmpty())
+            return CrowdSecLookupResult(
+                target = target,
+                decisions = parseDecisionsCsv(sections["DECISIONS"].orEmpty()),
+                inLocalWhitelist = wl["local"] == "yes",
+                inPortBindWhitelist = wl["portbind"] == "yes",
+                alerts = parseHistoryTsv(sections["ALERTS"].orEmpty()),
+            )
+        }
+
+        fun parseSummary(output: String): CrowdSecServerSummary {
+            val sections = parseSections(output)
+            val installed = sections["INSTALLED"]?.firstOrNull() == "yes"
+            if (!installed) return CrowdSecServerSummary(installed = false)
+            val st = parseKv(sections["STATE"].orEmpty())
+            val nft = parseKv(sections["NFT_DROPS"].orEmpty())
+            return CrowdSecServerSummary(
+                installed = true,
+                version = st["version"].orEmpty(),
+                engineState = st["engine"].orEmpty().ifEmpty { "inactive" },
+                bouncerState = st["bouncer"].orEmpty().ifEmpty { "none" },
+                localBans = st["local_bans"]?.toIntOrNull() ?: 0,
+                capiDecisions = st["capi_decisions"]?.toIntOrNull() ?: 0,
+                alerts24h = st["alerts_24h"]?.toIntOrNull() ?: 0,
+                uniqueIps24h = st["unique_ips_24h"]?.toIntOrNull() ?: 0,
+                timeline = parseTimelineTsv(sections["TIMELINE"].orEmpty()),
+                topScenarios = parseCountTsv(sections["TOP_SCENARIOS"].orEmpty()),
+                topCountries = parseCountTsv(sections["TOP_COUNTRIES"].orEmpty()),
+                topIps = parseTopIpsTsv(sections["TOP_IPS"].orEmpty()),
+                capiPkts = nft["capi_pkts"]?.toLongOrNull() ?: 0L,
+                capiBytes = nft["capi_bytes"]?.toLongOrNull() ?: 0L,
+                localPkts = nft["local_pkts"]?.toLongOrNull() ?: 0L,
+                localBytes = nft["local_bytes"]?.toLongOrNull() ?: 0L,
+                processedPkts = nft["processed_pkts"]?.toLongOrNull() ?: 0L,
+                processedBytes = nft["processed_bytes"]?.toLongOrNull() ?: 0L,
             )
         }
     }

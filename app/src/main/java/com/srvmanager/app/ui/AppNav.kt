@@ -15,6 +15,7 @@ import com.srvmanager.app.ui.kopia.KopiaScreen
 import com.srvmanager.app.ui.monitor.MonitorScreen
 import com.srvmanager.app.ui.portbind.PortBindScreen
 import com.srvmanager.app.ui.procs.ProcessesScreen
+import com.srvmanager.app.ui.security.CrowdSecOverviewScreen
 import com.srvmanager.app.ui.security.CrowdSecScreen
 import com.srvmanager.app.ui.security.SecurityScreen
 import com.srvmanager.app.ui.servers.KeySetupScreen
@@ -39,6 +40,13 @@ fun AppNav() {
                 onAdd = { nav.navigate("edit") },
                 onKeys = { nav.navigate("keys") },
                 onBackup = { nav.navigate("backup") },
+                onCrowdSecOverview = { nav.navigate("crowdsec-overview") },
+            )
+        }
+        composable("crowdsec-overview") {
+            CrowdSecOverviewScreen(
+                onBack = { nav.back() },
+                onOpenServer = { id -> nav.navigate("server/$id/security/crowdsec") },
             )
         }
         composable(

@@ -3,11 +3,14 @@ package com.srvmanager.app.ui.security
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.srvmanager.app.Graph
+import com.srvmanager.app.crowdsec.CrowdSecAnalytics
 import com.srvmanager.app.crowdsec.CrowdSecClient
+import com.srvmanager.app.crowdsec.CrowdSecLookupResult
 import com.srvmanager.app.crowdsec.CrowdSecStatus
 import com.srvmanager.app.ssh.ExecResult
 import com.srvmanager.app.ssh.friendlyMessage
 import com.srvmanager.app.ui.common.Step
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
@@ -16,8 +19,14 @@ import kotlinx.coroutines.launch
 class CrowdSecViewModel(private val serverId: String) : ViewModel() {
     data class UiState(
         val loading: Boolean = true,
+        val analyticsLoading: Boolean = false,
         val busy: String? = null,
         val status: CrowdSecStatus? = null,
+        val analytics: CrowdSecAnalytics? = null,
+        val days: Int = 1,
+        val lookupBusy: Boolean = false,
+        val lookup: CrowdSecLookupResult? = null,
+        val lookupError: String? = null,
         val error: Throwable? = null,
         val steps: List<Step> = emptyList(),
     )
@@ -31,16 +40,56 @@ class CrowdSecViewModel(private val serverId: String) : ViewModel() {
     }
 
     fun refresh() {
+        val days = _state.value.days
         _state.update { it.copy(loading = true, error = null) }
         viewModelScope.launch {
             try {
                 val status = client.status()
-                _state.update { it.copy(loading = false, status = status) }
+                _state.update { it.copy(status = status) }
+                val analytics = if (status.installed) runCatching { client.analytics(days) }.getOrNull() else null
+                _state.update { cur ->
+                    cur.copy(
+                        loading = false,
+                        analytics = if (cur.days == days) analytics else cur.analytics,
+                    )
+                }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 _state.update { it.copy(loading = false, error = e) }
             }
         }
     }
+
+    fun setDays(days: Int) {
+        if (days == _state.value.days && _state.value.analytics != null) return
+        _state.update { it.copy(days = days, analyticsLoading = true) }
+        viewModelScope.launch {
+            val analytics = runCatching { client.analytics(days) }.getOrNull()
+            _state.update { cur ->
+                if (cur.days == days) cur.copy(analyticsLoading = false, analytics = analytics ?: cur.analytics)
+                else cur
+            }
+        }
+    }
+
+    fun lookupIp(target: String) {
+        val clean = target.trim()
+        if (clean.isEmpty() || _state.value.lookupBusy) return
+        _state.update { it.copy(lookupBusy = true, lookupError = null) }
+        viewModelScope.launch {
+            try {
+                val res = client.lookup(clean)
+                _state.update { it.copy(lookupBusy = false, lookup = res) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _state.update { it.copy(lookupBusy = false, lookupError = e.friendlyMessage()) }
+            }
+        }
+    }
+
+    fun clearLookup() = _state.update { it.copy(lookup = null, lookupError = null) }
 
     private fun runOp(title: String, block: suspend () -> ExecResult) {
         if (_state.value.busy != null) return

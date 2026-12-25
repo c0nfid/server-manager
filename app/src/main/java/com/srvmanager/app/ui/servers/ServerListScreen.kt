@@ -24,6 +24,7 @@ import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.NetworkCheck
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.VpnKey
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Card
@@ -100,6 +101,7 @@ fun ServerListScreen(
     onAdd: () -> Unit,
     onKeys: () -> Unit,
     onBackup: () -> Unit,
+    onCrowdSecOverview: () -> Unit,
 ) {
     val data by Graph.repo.data.collectAsStateWithLifecycle()
     val reach by Reachability.states.collectAsStateWithLifecycle()
@@ -119,6 +121,9 @@ fun ServerListScreen(
         title = "Серверы",
         subtitle = "${data.servers.size} в списке",
         actions = {
+            IconButton(onClick = onCrowdSecOverview) {
+                Icon(Icons.Filled.Shield, contentDescription = "Сводка CrowdSec по серверам")
+            }
             IconButton(onClick = { Reachability.checkAll(data.servers) }) {
                 Icon(Icons.Filled.NetworkCheck, contentDescription = "Проверить доступность")
             }

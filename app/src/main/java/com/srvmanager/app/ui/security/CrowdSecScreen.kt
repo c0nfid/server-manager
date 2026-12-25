@@ -9,17 +9,22 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.BarChart
 import androidx.compose.material.icons.filled.Block
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Extension
 import androidx.compose.material.icons.filled.Link
+import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Router
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material.icons.filled.Tune
@@ -28,6 +33,7 @@ import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -37,6 +43,8 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Switch
+import androidx.compose.material3.Tab
+import androidx.compose.material3.TabRow
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -49,15 +57,21 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.srvmanager.app.Graph
+import com.srvmanager.app.crowdsec.CrowdSecAnalytics
 import com.srvmanager.app.crowdsec.CrowdSecClient
-import com.srvmanager.app.crowdsec.CrowdSecDecision
+import com.srvmanager.app.crowdsec.CrowdSecLookupResult
 import com.srvmanager.app.crowdsec.CrowdSecPortBindCompat
 import com.srvmanager.app.crowdsec.CrowdSecStatus
 import com.srvmanager.app.crowdsec.CrowdSecValidation
+import com.srvmanager.app.crowdsec.HistoryAlert
+import com.srvmanager.app.crowdsec.countryFlag
+import com.srvmanager.app.crowdsec.shortScenario
 import com.srvmanager.app.ui.common.AppScaffold
 import com.srvmanager.app.ui.common.ChipRow
 import com.srvmanager.app.ui.common.ConfirmDialog
@@ -71,9 +85,10 @@ import com.srvmanager.app.ui.common.TextInputDialog
 import com.srvmanager.app.ui.theme.StatusColors
 
 private sealed interface CsDialog {
-    data object Ban : CsDialog
-    data class Unban(val decision: CrowdSecDecision) : CsDialog
+    data class Ban(val prefillIp: String = "") : CsDialog
+    data class Unban(val target: String, val detail: String = "") : CsDialog
     data object WhitelistAdd : CsDialog
+    data class WhitelistAddConfirm(val target: String) : CsDialog
     data class WhitelistDel(val target: String) : CsDialog
     data object CollectionAdd : CsDialog
     data class CollectionDel(val name: String) : CsDialog
@@ -82,6 +97,8 @@ private sealed interface CsDialog {
     data object StopConfirm : CsDialog
 }
 
+private val TABS = listOf("Обзор", "Баны", "Алерты", "Модули")
+
 @Composable
 fun CrowdSecScreen(serverId: String, onBack: () -> Unit) {
     val vm: CrowdSecViewModel = viewModel(key = "crowdsec-$serverId") { CrowdSecViewModel(serverId) }
@@ -89,6 +106,7 @@ fun CrowdSecScreen(serverId: String, onBack: () -> Unit) {
     val server = remember(serverId) { Graph.repo.server(serverId) }
     val busy = state.busy != null
     var dialog by remember { mutableStateOf<CsDialog?>(null) }
+    var tab by rememberSaveable { mutableIntStateOf(0) }
     var showMetrics by rememberSaveable { mutableStateOf(false) }
 
     AppScaffold(
@@ -101,86 +119,127 @@ fun CrowdSecScreen(serverId: String, onBack: () -> Unit) {
             }
         },
     ) { padding ->
-        Column(
-            Modifier
-                .fillMaxSize()
-                .padding(padding)
-                .verticalScroll(rememberScrollState())
-                .padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
+        Column(Modifier.fillMaxSize().padding(padding)) {
             if (state.loading || busy) {
                 LinearProgressIndicator(Modifier.fillMaxWidth())
-                state.busy?.let { Text("Выполняется: $it", style = MaterialTheme.typography.bodySmall) }
+                state.busy?.let {
+                    Text(
+                        "Выполняется: $it",
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+                    )
+                }
             }
-            state.error?.let { ErrorCard(it, onRetry = { vm.refresh() }) }
-            if (state.steps.isNotEmpty()) StepsCard(state.steps, title = "Последняя операция")
 
             val status = state.status
-            if (status != null) {
-                if (!status.installed) {
-                    CrowdSecInstallCard(status, busy) { hours, escalate, syncPb, longBf, ipv6Range ->
-                        vm.install(hours, escalate, syncPb, longBf, ipv6Range)
+            if (status != null && status.installed) {
+                TabRow(selectedTabIndex = tab) {
+                    TABS.forEachIndexed { idx, title ->
+                        val badge = when (idx) {
+                            1 -> if (status.decisions.isNotEmpty()) " (${status.decisions.size})" else ""
+                            else -> ""
+                        }
+                        Tab(
+                            selected = tab == idx,
+                            onClick = { tab = idx },
+                            text = { Text("$title$badge", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                        )
                     }
-                } else {
-                    CrowdSecOverviewCard(
-                        status = status,
-                        busy = busy,
-                        onStart = { vm.start() },
-                        onStop = { dialog = CsDialog.StopConfirm },
-                        onRestart = { vm.restart() },
-                        onHubUpdate = { vm.hubUpdate() },
-                        onProfile = { dialog = CsDialog.Profile },
-                        onEnroll = { dialog = CsDialog.Enroll },
-                    )
-                    ExtendedModulesCard(
-                        status = status,
-                        busy = busy,
-                        onToggleLongBf = { vm.setLongBf(it) },
-                        onToggleIpv6Range = { vm.setIpv6ToRange(it) },
-                        onToggleDockerLogs = { vm.setDockerLogs(it) },
-                    )
-                    PortBindCompatCard(status.portBind, busy, onSync = { vm.syncPortBind() })
-                    DecisionsCard(
-                        decisions = status.decisions,
-                        busy = busy,
-                        onBan = { dialog = CsDialog.Ban },
-                        onUnban = { dialog = CsDialog.Unban(it) },
-                    )
-                    WhitelistCard(
-                        localList = status.whitelistLocal,
-                        portBindList = status.whitelistPortBind,
-                        busy = busy,
-                        onAdd = { dialog = CsDialog.WhitelistAdd },
-                        onDelete = { dialog = CsDialog.WhitelistDel(it) },
-                    )
-                    CollectionsCard(
-                        status = status,
-                        busy = busy,
-                        onInstall = { vm.installCollection(it) },
-                        onAddCustom = { dialog = CsDialog.CollectionAdd },
-                        onRemove = { dialog = CsDialog.CollectionDel(it) },
-                    )
-                    AlertsAndMetricsCard(
-                        status = status,
-                        showMetrics = showMetrics,
-                        onToggleMetrics = { showMetrics = !showMetrics },
-                    )
+                }
+            }
+
+            Column(
+                Modifier
+                    .fillMaxSize()
+                    .verticalScroll(rememberScrollState())
+                    .padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                state.error?.let { ErrorCard(it, onRetry = { vm.refresh() }) }
+                if (state.steps.isNotEmpty()) StepsCard(state.steps, title = "Последняя операция")
+
+                if (status != null) {
+                    if (!status.installed) {
+                        CrowdSecInstallCard(status, busy) { hours, escalate, syncPb, longBf, ipv6Range ->
+                            vm.install(hours, escalate, syncPb, longBf, ipv6Range)
+                        }
+                    } else {
+                        when (tab) {
+                            0 -> OverviewTab(
+                                status = status,
+                                analytics = state.analytics,
+                                days = state.days,
+                                analyticsLoading = state.analyticsLoading,
+                                busy = busy,
+                                onSelectDays = { vm.setDays(it) },
+                                onStart = { vm.start() },
+                                onStop = { dialog = CsDialog.StopConfirm },
+                                onRestart = { vm.restart() },
+                                onHubUpdate = { vm.hubUpdate() },
+                                onProfile = { dialog = CsDialog.Profile },
+                                onEnroll = { dialog = CsDialog.Enroll },
+                                onBanIp = { dialog = CsDialog.Ban(it) },
+                                onLookupIp = { ip ->
+                                    vm.lookupIp(ip)
+                                    tab = 1
+                                },
+                            )
+                            1 -> BansAndWhitelistTab(
+                                status = status,
+                                lookup = state.lookup,
+                                lookupBusy = state.lookupBusy,
+                                lookupError = state.lookupError,
+                                busy = busy,
+                                onLookup = { vm.lookupIp(it) },
+                                onClearLookup = { vm.clearLookup() },
+                                onBan = { dialog = CsDialog.Ban(it) },
+                                onUnban = { t, detail -> dialog = CsDialog.Unban(t, detail) },
+                                onWhitelistAdd = { dialog = CsDialog.WhitelistAdd },
+                                onWhitelistAddDirect = { dialog = CsDialog.WhitelistAddConfirm(it) },
+                                onWhitelistDel = { dialog = CsDialog.WhitelistDel(it) },
+                            )
+                            2 -> AlertsTab(
+                                status = status,
+                                analytics = state.analytics,
+                                showMetrics = showMetrics,
+                                busy = busy,
+                                onToggleMetrics = { showMetrics = !showMetrics },
+                                onBanIp = { dialog = CsDialog.Ban(it) },
+                                onWhitelistIp = { dialog = CsDialog.WhitelistAddConfirm(it) },
+                                onLookupIp = { ip ->
+                                    vm.lookupIp(ip)
+                                    tab = 1
+                                },
+                            )
+                            else -> ModulesTab(
+                                status = status,
+                                busy = busy,
+                                onToggleLongBf = { vm.setLongBf(it) },
+                                onToggleIpv6Range = { vm.setIpv6ToRange(it) },
+                                onToggleDockerLogs = { vm.setDockerLogs(it) },
+                                onSyncPortBind = { vm.syncPortBind() },
+                                onInstallCollection = { vm.installCollection(it) },
+                                onAddCustomCollection = { dialog = CsDialog.CollectionAdd },
+                                onRemoveCollection = { dialog = CsDialog.CollectionDel(it) },
+                            )
+                        }
+                    }
                 }
             }
         }
     }
 
     when (val d = dialog) {
-        CsDialog.Ban -> BanDialog(
+        is CsDialog.Ban -> BanDialog(
+            initialTarget = d.prefillIp,
             onDismiss = { dialog = null },
             onConfirm = { target, dur, reason -> vm.ban(target, dur, reason) },
         )
         is CsDialog.Unban -> ConfirmDialog(
-            title = "Снять бан с ${d.decision.target}?",
-            text = "Причина бана: ${d.decision.reason} (осталось ${d.decision.expiration}).",
+            title = "Снять бан с ${d.target}?",
+            text = d.detail.ifBlank { "Адрес ${d.target} будет удалён из активных банов CrowdSec." },
             confirmText = "Разбанить",
-            onConfirm = { vm.unban(d.decision.target) },
+            onConfirm = { vm.unban(d.target) },
             onDismiss = { dialog = null },
         )
         CsDialog.WhitelistAdd -> TextInputDialog(
@@ -189,6 +248,13 @@ fun CrowdSecScreen(serverId: String, onBack: () -> Unit) {
             confirmText = "Добавить",
             validate = { if (CrowdSecValidation.isValidTarget(it)) null else "Введите корректный IPv4/IPv6 или CIDR" },
             onConfirm = { vm.whitelistAdd(it) },
+            onDismiss = { dialog = null },
+        )
+        is CsDialog.WhitelistAddConfirm -> ConfirmDialog(
+            title = "Добавить ${d.target} в белый список?",
+            text = "Адрес ${d.target} будет добавлен в 01-local-whitelist.yaml и перестанет баниться парсерами CrowdSec.",
+            confirmText = "Добавить",
+            onConfirm = { vm.whitelistAdd(d.target) },
             onDismiss = { dialog = null },
         )
         is CsDialog.WhitelistDel -> ConfirmDialog(
@@ -239,6 +305,440 @@ fun CrowdSecScreen(serverId: String, onBack: () -> Unit) {
         )
         null -> Unit
     }
+}
+
+@Composable
+private fun OverviewTab(
+    status: CrowdSecStatus,
+    analytics: CrowdSecAnalytics?,
+    days: Int,
+    analyticsLoading: Boolean,
+    busy: Boolean,
+    onSelectDays: (Int) -> Unit,
+    onStart: () -> Unit,
+    onStop: () -> Unit,
+    onRestart: () -> Unit,
+    onHubUpdate: () -> Unit,
+    onProfile: () -> Unit,
+    onEnroll: () -> Unit,
+    onBanIp: (String) -> Unit,
+    onLookupIp: (String) -> Unit,
+) {
+    CrowdSecOverviewCard(status, busy, onStart, onStop, onRestart, onHubUpdate, onProfile, onEnroll)
+
+    if (analytics != null) {
+        if (analytics.nftDrops.totalProcessedPkts > 0 || analytics.nftDrops.totalDroppedPkts > 0) {
+            NftDropsCard(analytics.nftDrops)
+        }
+
+        SectionCard(title = "Аналитика атак (crowdsec.db)", icon = Icons.Filled.BarChart) {
+            ChipRow {
+                listOf(1 to "24 часа", 7 to "7 дней", 30 to "30 дней").forEach { (d, label) ->
+                    FilterChip(
+                        selected = days == d,
+                        onClick = { onSelectDays(d) },
+                        label = { Text(label) },
+                        enabled = !analyticsLoading,
+                    )
+                }
+            }
+            if (analyticsLoading) {
+                Spacer(Modifier.height(6.dp))
+                LinearProgressIndicator(Modifier.fillMaxWidth())
+            }
+            Spacer(Modifier.height(8.dp))
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                MetricTile("Алертов", analytics.totalAlerts.toString(), "за ${if (days == 1) "24ч" else "${days}д"}", MaterialTheme.colorScheme.primary, Modifier.weight(1f))
+                MetricTile("Уникальных IP", analytics.uniqueIps.toString(), "атакующих", StatusColors.warn, Modifier.weight(1f))
+                MetricTile("Локальных банов", status.decisions.size.toString(), "активно", StatusColors.bad, Modifier.weight(1f))
+            }
+            Spacer(Modifier.height(10.dp))
+            AttackBarChart(analytics.timeline)
+        }
+
+        if (analytics.topScenarios.isNotEmpty()) {
+            SectionCard(title = "Топ сценариев", icon = Icons.Filled.Warning) {
+                BreakdownBars(
+                    entries = analytics.topScenarios,
+                    labelFormatter = { shortScenario(it) },
+                    barColor = MaterialTheme.colorScheme.primary,
+                )
+            }
+        }
+
+        if (analytics.topCountries.isNotEmpty()) {
+            SectionCard(title = "Топ стран", icon = Icons.Filled.Public) {
+                BreakdownBars(
+                    entries = analytics.topCountries,
+                    labelFormatter = { code ->
+                        val f = countryFlag(code)
+                        if (f.isNotEmpty()) "$f  $code" else code
+                    },
+                    barColor = StatusColors.warn,
+                )
+            }
+        }
+
+        if (analytics.topIps.isNotEmpty()) {
+            SectionCard(title = "Топ атакующих IP", icon = Icons.Filled.Block) {
+                analytics.topIps.forEachIndexed { idx, entry ->
+                    if (idx > 0) HorizontalDivider(Modifier.padding(vertical = 4.dp))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f).clickable { onLookupIp(entry.ip) }) {
+                            val flag = countryFlag(entry.country)
+                            Text(
+                                "${if (flag.isNotEmpty()) "$flag " else ""}${entry.ip}  (${entry.count})",
+                                fontFamily = FontFamily.Monospace,
+                                style = MaterialTheme.typography.bodyMedium,
+                            )
+                            Text(
+                                shortScenario(entry.lastScenario) +
+                                    if (entry.asName.isNotBlank()) " · ${entry.asName}" else "",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        TextButton(onClick = { onBanIp(entry.ip) }, enabled = !busy) { Text("Бан") }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun BansAndWhitelistTab(
+    status: CrowdSecStatus,
+    lookup: CrowdSecLookupResult?,
+    lookupBusy: Boolean,
+    lookupError: String?,
+    busy: Boolean,
+    onLookup: (String) -> Unit,
+    onClearLookup: () -> Unit,
+    onBan: (String) -> Unit,
+    onUnban: (String, String) -> Unit,
+    onWhitelistAdd: () -> Unit,
+    onWhitelistAddDirect: (String) -> Unit,
+    onWhitelistDel: (String) -> Unit,
+) {
+    var searchIp by rememberSaveable { mutableStateOf("") }
+    var filterQuery by rememberSaveable { mutableStateOf("") }
+    val validSearch = CrowdSecValidation.isValidTarget(searchIp)
+
+    SectionCard(title = "Проверка IP (локально + CAPI ~${status.capiDecisions})", icon = Icons.Filled.Search) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedTextField(
+                value = searchIp,
+                onValueChange = { searchIp = it.trim() },
+                label = { Text("IP или CIDR") },
+                singleLine = true,
+                isError = searchIp.isNotEmpty() && !validSearch,
+                modifier = Modifier.weight(1f),
+            )
+            Button(
+                onClick = { onLookup(searchIp) },
+                enabled = !lookupBusy && validSearch,
+            ) {
+                if (lookupBusy) CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                else Text("Найти")
+            }
+        }
+        if (lookupError != null) {
+            Spacer(Modifier.height(6.dp))
+            Text(lookupError, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+        }
+        if (lookup != null) {
+            Spacer(Modifier.height(8.dp))
+            HorizontalDivider()
+            Spacer(Modifier.height(8.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(lookup.target, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+                IconButton(onClick = onClearLookup) { Icon(Icons.Filled.Close, contentDescription = "Закрыть") }
+            }
+            if (lookup.decisions.isEmpty()) {
+                Text("Не найден в активных банах (ни локально, ни в CAPI).", style = MaterialTheme.typography.bodySmall, color = StatusColors.ok)
+            } else {
+                lookup.decisions.forEach { d ->
+                    Text(
+                        "БАН (${d.source}): ${shortScenario(d.reason)} · осталось ${d.expiration}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = StatusColors.bad,
+                    )
+                }
+            }
+            if (lookup.inLocalWhitelist || lookup.inPortBindWhitelist) {
+                Text(
+                    "В белом списке: " + listOfNotNull(
+                        if (lookup.inLocalWhitelist) "локальный" else null,
+                        if (lookup.inPortBindWhitelist) "PortBind" else null,
+                    ).joinToString(", "),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = StatusColors.ok,
+                )
+            }
+            if (lookup.alerts.isNotEmpty()) {
+                Spacer(Modifier.height(4.dp))
+                Text("История алертов (${lookup.alerts.size}):", style = MaterialTheme.typography.labelMedium)
+                lookup.alerts.take(5).forEach { a ->
+                    Text(
+                        "${a.createdAt} · ${shortScenario(a.scenario)} (${a.events} соб.)",
+                        fontFamily = FontFamily.Monospace,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+            Spacer(Modifier.height(6.dp))
+            ChipRow {
+                if (lookup.decisions.isNotEmpty()) {
+                    OutlinedButton(onClick = { onUnban(lookup.target, "Снять активный бан с ${lookup.target}?") }, enabled = !busy) {
+                        Text("Разбанить")
+                    }
+                } else {
+                    OutlinedButton(onClick = { onBan(lookup.target) }, enabled = !busy) { Text("Забанить") }
+                }
+                if (!lookup.inLocalWhitelist) {
+                    OutlinedButton(onClick = { onWhitelistAddDirect(lookup.target) }, enabled = !busy) { Text("В белый список") }
+                }
+            }
+        }
+    }
+
+    val filteredDecisions = remember(status.decisions, filterQuery) {
+        val q = filterQuery.trim()
+        if (q.isEmpty()) status.decisions else status.decisions.filter { d ->
+            d.target.contains(q, ignoreCase = true) ||
+                d.reason.contains(q, ignoreCase = true) ||
+                d.country.contains(q, ignoreCase = true) ||
+                d.autonomousSystem.contains(q, ignoreCase = true)
+        }
+    }
+
+    SectionCard(
+        title = "Активные локальные баны (${status.decisions.size})",
+        icon = Icons.Filled.Block,
+        trailing = {
+            TextButton(onClick = { onBan("") }, enabled = !busy) {
+                Icon(Icons.Filled.Add, contentDescription = null)
+                Spacer(Modifier.width(4.dp))
+                Text("Забанить")
+            }
+        },
+    ) {
+        if (status.decisions.size > 5) {
+            OutlinedTextField(
+                value = filterQuery,
+                onValueChange = { filterQuery = it },
+                placeholder = { Text("Фильтр по IP, стране, сценарию") },
+                leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Spacer(Modifier.height(8.dp))
+        }
+        if (filteredDecisions.isEmpty()) {
+            Text(
+                if (status.decisions.isEmpty()) "Локальных банов сейчас нет (Community Blocklist активен отдельно)." else "Ничего не найдено.",
+                style = MaterialTheme.typography.bodyMedium,
+            )
+        } else {
+            filteredDecisions.forEachIndexed { idx, d ->
+                if (idx > 0) HorizontalDivider(Modifier.padding(vertical = 4.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        val flag = countryFlag(d.country)
+                        Text(
+                            "${if (flag.isNotEmpty()) "$flag " else ""}${d.target}",
+                            fontFamily = FontFamily.Monospace,
+                        )
+                        Text(
+                            "${shortScenario(d.reason)} · осталось ${d.expiration}" +
+                                if (d.country.isNotBlank()) " · ${d.country}" else "",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    IconButton(
+                        onClick = { onUnban(d.target, "Причина: ${d.reason} (осталось ${d.expiration}).") },
+                        enabled = !busy,
+                    ) {
+                        Icon(Icons.Filled.Delete, contentDescription = "Разбанить")
+                    }
+                }
+            }
+        }
+    }
+
+    WhitelistCard(
+        localList = status.whitelistLocal,
+        portBindList = status.whitelistPortBind,
+        busy = busy,
+        onAdd = onWhitelistAdd,
+        onDelete = onWhitelistDel,
+    )
+}
+
+@Composable
+private fun AlertsTab(
+    status: CrowdSecStatus,
+    analytics: CrowdSecAnalytics?,
+    showMetrics: Boolean,
+    busy: Boolean,
+    onToggleMetrics: () -> Unit,
+    onBanIp: (String) -> Unit,
+    onWhitelistIp: (String) -> Unit,
+    onLookupIp: (String) -> Unit,
+) {
+    val allAlerts: List<HistoryAlert> = remember(analytics, status.alerts) {
+        val fromDb = analytics?.history.orEmpty()
+        if (fromDb.isNotEmpty()) {
+            fromDb
+        } else {
+            status.alerts.map { a ->
+                HistoryAlert(
+                    id = a.id,
+                    createdAt = a.createdAt,
+                    ip = a.value,
+                    scenario = a.reason,
+                    country = a.country,
+                    events = 0,
+                    decisionsCount = if (a.decisions.isNotBlank()) 1 else 0,
+                    asName = "",
+                )
+            }
+        }
+    }
+
+    var query by rememberSaveable { mutableStateOf("") }
+    var selectedScenario by rememberSaveable { mutableStateOf("") }
+    var selectedCountry by rememberSaveable { mutableStateOf("") }
+
+    val scenarios = remember(allAlerts) { allAlerts.map { it.scenario }.distinct().take(8) }
+    val countries = remember(allAlerts) { allAlerts.map { it.country }.filter { it.isNotBlank() }.distinct().take(10) }
+
+    val filtered = remember(allAlerts, query, selectedScenario, selectedCountry) {
+        val q = query.trim()
+        allAlerts.filter { a ->
+            (selectedScenario.isEmpty() || a.scenario == selectedScenario) &&
+                (selectedCountry.isEmpty() || a.country == selectedCountry) &&
+                (q.isEmpty() || a.ip.contains(q, ignoreCase = true) || a.scenario.contains(q, ignoreCase = true) || a.asName.contains(q, ignoreCase = true))
+        }
+    }
+
+    SectionCard(
+        title = "История алертов (${filtered.size}/${allAlerts.size})",
+        icon = Icons.Filled.Warning,
+        trailing = {
+            if (status.metrics.isNotBlank()) {
+                TextButton(onClick = onToggleMetrics) { Text(if (showMetrics) "Скрыть метрики" else "Метрики") }
+            }
+        },
+    ) {
+        if (showMetrics && status.metrics.isNotBlank()) {
+            OutputBlock(status.metrics)
+            Spacer(Modifier.height(8.dp))
+        }
+        OutlinedTextField(
+            value = query,
+            onValueChange = { query = it },
+            placeholder = { Text("Поиск по IP, сценарию, провайдеру") },
+            leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth(),
+        )
+        if (scenarios.size > 1) {
+            Spacer(Modifier.height(6.dp))
+            ChipRow {
+                FilterChip(selected = selectedScenario.isEmpty(), onClick = { selectedScenario = "" }, label = { Text("Все сценарии") })
+                scenarios.forEach { sc ->
+                    FilterChip(
+                        selected = selectedScenario == sc,
+                        onClick = { selectedScenario = if (selectedScenario == sc) "" else sc },
+                        label = { Text(shortScenario(sc)) },
+                    )
+                }
+            }
+        }
+        if (countries.size > 1) {
+            Spacer(Modifier.height(4.dp))
+            ChipRow {
+                FilterChip(selected = selectedCountry.isEmpty(), onClick = { selectedCountry = "" }, label = { Text("Все страны") })
+                countries.forEach { cc ->
+                    val flag = countryFlag(cc)
+                    FilterChip(
+                        selected = selectedCountry == cc,
+                        onClick = { selectedCountry = if (selectedCountry == cc) "" else cc },
+                        label = { Text(if (flag.isNotEmpty()) "$flag $cc" else cc) },
+                    )
+                }
+            }
+        }
+        Spacer(Modifier.height(8.dp))
+        if (filtered.isEmpty()) {
+            Text("Подходящих алертов нет.", style = MaterialTheme.typography.bodyMedium)
+        } else {
+            filtered.take(60).forEachIndexed { idx, a ->
+                if (idx > 0) HorizontalDivider(Modifier.padding(vertical = 6.dp))
+                val validIp = CrowdSecValidation.isValidTarget(a.ip)
+                Column(Modifier.fillMaxWidth().clickable(enabled = validIp) { onLookupIp(a.ip) }) {
+                    val flag = countryFlag(a.country)
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            "${if (flag.isNotEmpty()) "$flag " else ""}${a.ip}",
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Text(
+                            if (a.decisionsCount > 0) "бан" else "алерт",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (a.decisionsCount > 0) StatusColors.bad else StatusColors.warn,
+                        )
+                    }
+                    Text(
+                        "${shortScenario(a.scenario)} · ${a.createdAt}" +
+                            if (a.events > 0) " · ${a.events} соб." else "",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    if (a.asName.isNotBlank()) {
+                        Text(
+                            a.asName,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    if (validIp) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            TextButton(onClick = { onBanIp(a.ip) }, enabled = !busy) { Text("Забанить") }
+                            TextButton(onClick = { onWhitelistIp(a.ip) }, enabled = !busy) { Text("В белый список") }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ModulesTab(
+    status: CrowdSecStatus,
+    busy: Boolean,
+    onToggleLongBf: (Boolean) -> Unit,
+    onToggleIpv6Range: (Boolean) -> Unit,
+    onToggleDockerLogs: (Boolean) -> Unit,
+    onSyncPortBind: () -> Unit,
+    onInstallCollection: (String) -> Unit,
+    onAddCustomCollection: () -> Unit,
+    onRemoveCollection: (String) -> Unit,
+) {
+    ExtendedModulesCard(status, busy, onToggleLongBf, onToggleIpv6Range, onToggleDockerLogs)
+    PortBindCompatCard(status.portBind, busy, onSync = onSyncPortBind)
+    CollectionsCard(status, busy, onInstallCollection, onAddCustomCollection, onRemoveCollection)
 }
 
 @Composable
@@ -490,48 +990,6 @@ private fun PortBindCompatCard(
 }
 
 @Composable
-private fun DecisionsCard(
-    decisions: List<CrowdSecDecision>,
-    busy: Boolean,
-    onBan: () -> Unit,
-    onUnban: (CrowdSecDecision) -> Unit,
-) {
-    SectionCard(
-        title = "Активные локальные баны (${decisions.size})",
-        icon = Icons.Filled.Block,
-        trailing = {
-            TextButton(onClick = onBan, enabled = !busy) {
-                Icon(Icons.Filled.Add, contentDescription = null)
-                Spacer(Modifier.width(4.dp))
-                Text("Забанить")
-            }
-        },
-    ) {
-        if (decisions.isEmpty()) {
-            Text("Локальных банов сейчас нет (Community Blocklist активен отдельно).", style = MaterialTheme.typography.bodyMedium)
-        } else {
-            decisions.forEachIndexed { idx, d ->
-                if (idx > 0) HorizontalDivider(Modifier.padding(vertical = 4.dp))
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Column(Modifier.weight(1f)) {
-                        Text(d.target, fontFamily = FontFamily.Monospace)
-                        Text(
-                            "${d.reason} · осталось ${d.expiration}" +
-                                (if (d.country.isNotBlank()) " · ${d.country}" else ""),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                    IconButton(onClick = { onUnban(d) }, enabled = !busy) {
-                        Icon(Icons.Filled.Delete, contentDescription = "Разбанить")
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
 private fun WhitelistCard(
     localList: List<String>,
     portBindList: List<String>,
@@ -628,49 +1086,14 @@ private fun CollectionsCard(
 }
 
 @Composable
-private fun AlertsAndMetricsCard(
-    status: CrowdSecStatus,
-    showMetrics: Boolean,
-    onToggleMetrics: () -> Unit,
+fun BanDialog(
+    initialTarget: String = "",
+    title: String = "Забанить IP / подсеть",
+    confirmLabel: String = "Забанить",
+    onDismiss: () -> Unit,
+    onConfirm: (String, String, String) -> Unit,
 ) {
-    SectionCard(
-        title = "Последние алерты (${status.alerts.size})",
-        icon = Icons.Filled.Warning,
-        trailing = {
-            if (status.metrics.isNotBlank()) {
-                TextButton(onClick = onToggleMetrics) { Text(if (showMetrics) "Скрыть метрики" else "Метрики") }
-            }
-        },
-    ) {
-        if (showMetrics && status.metrics.isNotBlank()) {
-            OutputBlock(status.metrics)
-            Spacer(Modifier.height(8.dp))
-        }
-        if (status.alerts.isEmpty()) {
-            Text("Алертов пока нет.", style = MaterialTheme.typography.bodyMedium)
-        } else {
-            status.alerts.take(10).forEachIndexed { idx, a ->
-                if (idx > 0) HorizontalDivider(Modifier.padding(vertical = 4.dp))
-                Text(
-                    "${a.value} · ${a.reason}",
-                    fontFamily = FontFamily.Monospace,
-                    style = MaterialTheme.typography.bodySmall,
-                )
-                Text(
-                    "${a.createdAt}" +
-                        (if (a.country.isNotBlank()) " · ${a.country}" else "") +
-                        (if (a.decisions.isNotBlank()) " · ${a.decisions}" else " · без бана"),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun BanDialog(onDismiss: () -> Unit, onConfirm: (String, String, String) -> Unit) {
-    var target by remember { mutableStateOf("") }
+    var target by remember(initialTarget) { mutableStateOf(initialTarget) }
     var duration by remember { mutableStateOf("24h") }
     var reason by remember { mutableStateOf("") }
     val validTarget = CrowdSecValidation.isValidTarget(target)
@@ -678,7 +1101,7 @@ private fun BanDialog(onDismiss: () -> Unit, onConfirm: (String, String, String)
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Забанить IP / подсеть") },
+        title = { Text(title) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedTextField(
@@ -715,7 +1138,7 @@ private fun BanDialog(onDismiss: () -> Unit, onConfirm: (String, String, String)
                     onDismiss()
                     onConfirm(target.trim(), duration.trim(), reason.trim())
                 },
-            ) { Text("Забанить") }
+            ) { Text(confirmLabel) }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Отмена") } },
     )
@@ -751,7 +1174,7 @@ private fun ProfileDialog(
                 ) {
                     Checkbox(checked = escalate, onCheckedChange = { escalate = it })
                     Text(
-                        "Прогрессивная эскалация (SSH: ${hours}ч → ${hours * 3}ч → ${hours * 7}ч → до 30д, включая ssh-time-based-bf)",
+                        "Прогрессивная эскалация (SSH: ${hours}ч → ${hours * 3}ч → ${hours * 7}ч → до 30д, включая ssh-time-based-bf и local/ssh-long-bf)",
                         style = MaterialTheme.typography.bodySmall,
                     )
                 }
